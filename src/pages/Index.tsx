@@ -3,7 +3,7 @@ import { FieldServiceDataService } from '@/services/fieldServiceData'
 import { Tecnico, OrdemServico, CategoriaCapacidade, ChamadoAberto } from '@/types/fieldService'
 import { QuadroDespacho } from '@/components/dashboard/QuadroDespacho'
 import { MapaTempoReal } from '@/components/dashboard/MapaTempoReal'
-import { CapacidadeEquipe } from '@/components/dashboard/CapacidadeEquipe'
+import { CapacidadeEquipe, CapacidadeDonut } from '@/components/dashboard/CapacidadeEquipe'
 import { useConfig } from '@/context/ConfigContext'
 import { Loader2 } from 'lucide-react'
 
@@ -47,22 +47,28 @@ const Index: React.FC = () => {
   }
 
   return (
-    <div className="flex-1 p-3 md:p-4 lg:p-4 max-w-[1920px] mx-auto w-full flex flex-col">
-      {/* Grade de 3 Colunas: Desktop (38% / 33% / 29%), Mobile Empilhado */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 flex-1 items-stretch">
-        {/* Coluna Esquerda: Quadro de Despacho (38% ≈ 4.5 a 5 de 12 colunas) */}
-        <section className="lg:col-span-5 h-[620px] lg:h-[calc(100vh-5.5rem)] min-h-[580px]">
+    // Modo TV (lg+): altura exata do restante da viewport (100vh - cabeçalho 56px), sem rolagem
+    <div className="flex-1 p-3 md:p-4 max-w-[1920px] mx-auto w-full flex flex-col lg:min-h-0 lg:overflow-hidden">
+      {/* Grade de 3 Colunas no modo TV: 40% / 33% / 27%, Mobile Empilhado */}
+      <div className="grid grid-cols-1 lg:grid-cols-[40fr_33fr_27fr] gap-3 lg:gap-4 flex-1 lg:min-h-0 items-stretch">
+        {/* Coluna 1 (Esquerda ~40%): Quadro de Despacho */}
+        <section className="h-[620px] lg:h-full lg:min-h-0">
           <QuadroDespacho tecnicos={tecnicos} ordensServico={ordensServico} />
         </section>
 
-        {/* Coluna Central: Mapa em Tempo Real (33% ≈ 4 de 12 colunas) */}
-        <section className="lg:col-span-4 h-[500px] lg:h-[calc(100vh-5.5rem)] min-h-[500px]">
+        {/* Coluna 2 (Centro ~33%): Mapa em Tempo Real, altura total da coluna */}
+        <section className="h-[500px] lg:h-full lg:min-h-0">
           <MapaTempoReal tecnicos={tecnicos} chamadosAbertos={chamadosAbertos} />
         </section>
 
-        {/* Coluna Direita: Capacidade da Equipe (29% ≈ 3 de 12 colunas) */}
-        <section className="lg:col-span-3 h-[500px] lg:h-[calc(100vh-5.5rem)] min-h-[500px]">
-          <CapacidadeEquipe capacidades={capacidades} tecnicos={tecnicos} />
+        {/* Coluna 3 (Direita ~27%): Capacidade em cima + Donut abaixo, juntos na altura da tela */}
+        <section className="h-[500px] lg:h-full lg:min-h-0 flex flex-col gap-3 lg:gap-4">
+          <div className="flex-1 min-h-[260px] lg:min-h-0">
+            <CapacidadeEquipe capacidades={capacidades} />
+          </div>
+          <div className="shrink-0">
+            <CapacidadeDonut tecnicos={tecnicos} />
+          </div>
         </section>
       </div>
     </div>

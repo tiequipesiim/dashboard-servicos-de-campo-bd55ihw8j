@@ -37,17 +37,19 @@ export const QuadroDespacho: React.FC<QuadroDespachoProps> = ({ tecnicos, ordens
 
   return (
     <div className="bg-[#0E1F38] rounded-xl border border-[#1E3A5F] flex flex-col h-full shadow-lg overflow-hidden">
-      {/* Cabeçalho do Card */}
-      <div className="p-4 border-b border-[#1E3A5F] flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-lg bg-blue-600/20 border border-blue-500/30 flex items-center justify-center text-blue-400">
+      {/* Cabeçalho do Card (compacto para o modo TV) */}
+      <div className="px-3 py-2.5 border-b border-[#1E3A5F] flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-9 h-9 rounded-lg bg-blue-600/20 border border-blue-500/30 flex items-center justify-center text-blue-400 shrink-0">
             <Calendar className="w-5 h-5 text-blue-400" />
           </div>
-          <div>
-            <h2 className="text-base font-bold text-white tracking-tight leading-tight">
+          <div className="min-w-0">
+            <h2 className="text-sm font-bold text-white tracking-tight leading-tight truncate">
               Quadro de Despacho
             </h2>
-            <p className="text-xs text-slate-400">Técnicos, ordens de serviço e agenda do dia</p>
+            <p className="text-[11px] text-slate-400 truncate">
+              Técnicos, ordens de serviço e agenda do dia
+            </p>
           </div>
         </div>
 
@@ -77,18 +79,18 @@ export const QuadroDespacho: React.FC<QuadroDespachoProps> = ({ tecnicos, ordens
         </div>
       </div>
 
-      {/* Grade de Timeline */}
-      <div className="flex-1 flex flex-col overflow-x-auto min-w-[540px]">
+      {/* Grade de Timeline (largura 100% da coluna, sem rolagem horizontal) */}
+      <div className="flex-1 flex flex-col min-w-0">
         {/* Eixo de Horas (Cabeçalho da Grade) */}
         <div className="flex border-b border-[#1E3A5F] bg-[#0A1628]/60 text-xs font-mono text-slate-400">
-          <div className="w-48 shrink-0 px-3 py-2 border-r border-[#1E3A5F] font-semibold text-slate-300">
+          <div className="w-36 xl:w-44 shrink-0 px-2.5 py-2 border-r border-[#1E3A5F] font-semibold text-slate-300 text-[11px]">
             Técnico | Total hoje
           </div>
-          <div className="flex-1 grid grid-cols-5 relative px-1 py-2 text-center">
+          <div className="flex-1 min-w-0 grid grid-cols-5 relative px-1 py-2 text-center">
             {marcadoresHoras.map((hora, idx) => (
               <span
                 key={hora}
-                className={`text-[11px] ${
+                className={`text-[11px] whitespace-nowrap ${
                   idx === 0
                     ? 'text-left'
                     : idx === marcadoresHoras.length - 1
@@ -113,7 +115,7 @@ export const QuadroDespacho: React.FC<QuadroDespachoProps> = ({ tecnicos, ordens
                 className="flex h-16 items-center hover:bg-slate-800/20 transition-colors"
               >
                 {/* Coluna Fixa do Técnico */}
-                <div className="w-48 shrink-0 px-3 flex items-center justify-between border-r border-[#1E3A5F] h-full bg-[#0A1628]/30">
+                <div className="w-36 xl:w-44 shrink-0 px-2.5 flex items-center justify-between border-r border-[#1E3A5F] h-full bg-[#0A1628]/30">
                   <div className="flex items-center gap-2 overflow-hidden">
                     <Avatar className="w-7 h-7 border border-[#1E3A5F] shrink-0 bg-slate-800">
                       <AvatarFallback className="text-[10px] font-bold text-blue-300 bg-blue-950">
@@ -133,7 +135,7 @@ export const QuadroDespacho: React.FC<QuadroDespachoProps> = ({ tecnicos, ordens
                 </div>
 
                 {/* Eixo de Linha do Tempo com Blocos de OS */}
-                <div className="flex-1 relative h-full bg-[#081120]/40">
+                <div className="flex-1 min-w-0 relative h-full bg-[#081120]/40">
                   {/* Linhas de Grade de Horas (08, 10, 12, 14, 16, 18) */}
                   <div className="absolute inset-0 grid grid-cols-5 pointer-events-none">
                     <div className="border-r border-[#1E3A5F]/40 h-full" />
@@ -247,17 +249,20 @@ export const QuadroDespacho: React.FC<QuadroDespachoProps> = ({ tecnicos, ordens
         </div>
 
         {/* Resumo */}
-        <div className="flex items-center gap-3 text-slate-400 font-mono text-[11px]">
+        <div className="flex items-center gap-2.5 text-slate-400 font-mono text-[10px] shrink-0">
           <span className="flex items-center gap-1">
-            <UserCheck className="w-3.5 h-3.5 text-blue-400" />
-            <strong className="text-white">{tecnicos.length}</strong> técnicos ativos
+            <UserCheck className="w-3 h-3 text-blue-400 shrink-0" />
+            <span className="hidden xl:inline">
+              <strong className="text-white">{tecnicos.length}</strong> técnicos ativos
+            </span>
+            <strong className="text-white xl:hidden">{tecnicos.length}</strong>
           </span>
-          <span className="flex items-center gap-1">
-            <Clock className="w-3.5 h-3.5 text-blue-400" />
+          <span className="flex items-center gap-1 whitespace-nowrap">
+            <Clock className="w-3 h-3 text-blue-400 shrink-0" />
             <strong className="text-white">
               {tecnicos.reduce((acc, t) => acc + t.horasAlocadas, 0)}h
             </strong>{' '}
-            / {tecnicos.reduce((acc, t) => acc + t.horasTotais, 0)}h totais
+            / {tecnicos.reduce((acc, t) => acc + t.horasTotais, 0)}h
           </span>
         </div>
       </div>
