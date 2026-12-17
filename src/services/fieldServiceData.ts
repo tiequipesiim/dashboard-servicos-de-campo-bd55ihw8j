@@ -64,7 +64,7 @@ export class FieldServiceDataService {
     }
     // Só envia a chave quando o usuário digitou uma nova (evita sobrescrever com vazio)
     if (input.apiKey && input.apiKey.trim().length > 0) {
-      body.chave = input.apiKey.trim()
+      body.api_key = input.apiKey.trim()
     }
     try {
       const res = await fetch(`${PROXY_BASE}/config`, {
