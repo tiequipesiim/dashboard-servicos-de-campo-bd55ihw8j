@@ -11,32 +11,42 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { useConfig } from '@/context/ConfigContext'
-import { KeyRound, ShieldAlert, RefreshCw, Server, CheckCircle2 } from 'lucide-react'
+import { FieldServiceDataService, USER_AGENT_PADRAO } from '@/services/fieldServiceData'
+import { KeyRound, ShieldAlert, RefreshCw, Server, CheckCircle2, Loader2 } from 'lucide-react'
 
 export const ApiConfigModal: React.FC = () => {
-  const { config, isModalOpen, closeModal, saveConfig } = useConfig()
+  const { config, isModalOpen, closeModal, saveConfig, atualizarStatus } = useConfig()
   const [apiKey, setApiKey] = useState('')
-  const [userAgent, setUserAgent] = useState('AppEscritorio/1.0')
+  const [userAgent, setUserAgent] = useState(USER_AGENT_PADRAO)
   const [intervaloSegundos, setIntervaloSegundos] = useState(30)
   const [salvando, setSalvando] = useState(false)
+  const [erro, setErro] = useState('')
 
+  // Sincroniza o status de conexão automaticamente ao abrir o modal.
   useEffect(() => {
     if (isModalOpen) {
-      setApiKey(config.apiKey || '')
-      setUserAgent(config.userAgent || 'AppEscritorio/1.0')
-      setIntervaloSegundos(config.intervaloSegundos || 30)
+      setErro('')
+      setApiKey('') // nunca pré-preenche a chave: ela não vai ao frontend
+      FieldServiceDataService.obterStatusConexao().then((cfg) => {
+        setUserAgent(cfg.userAgent || USER_AGENT_PADRAO)
+        setIntervaloSegundos(cfg.intervaloSegundos || 30)
+      })
     }
-  }, [isModalOpen, config])
+  }, [isModalOpen])
 
   const handleSalvar = async (e: React.FormEvent) => {
     e.preventDefault()
     setSalvando(true)
+    setErro('')
     try {
       await saveConfig({
-        apiKey,
+        apiKey: apiKey.trim() || undefined, // vazio = só preferências, mantém a chave salva
         userAgent,
         intervaloSegundos: Number(intervaloSegundos) || 30,
       })
+      await atualizarStatus()
+    } catch (err) {
+      setErro(err instanceof Error ? err.message : 'Erro ao salvar a configuração.')
     } finally {
       setSalvando(false)
     }
@@ -62,24 +72,24 @@ export const ApiConfigModal: React.FC = () => {
         </DialogHeader>
 
         <form onSubmit={handleSalvar} className="space-y-4 pt-2">
-          {/* Status Atual */}
+          {/* Status Atual — apenas booleano, nunca a chave */}
           <div className="p-3 rounded-lg border bg-[#0A1628]/80 border-[#1E3A5F] flex items-center justify-between text-xs">
             <div className="flex items-center gap-2">
               <span className="text-slate-400">Modo operacional:</span>
               {config.conectado ? (
                 <span className="flex items-center gap-1.5 text-emerald-400 font-semibold bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">
-                  <CheckCircle2 className="w-3.5 h-3.5" /> API Conectada
+                  <CheckCircle2 className="w-3.5 h-3.5" /> Conectado
                 </span>
               ) : (
                 <span className="flex items-center gap-1.5 text-amber-400 font-semibold bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/20">
-                  <ShieldAlert className="w-3.5 h-3.5" /> Mock Data Ativo (Simulação)
+                  <ShieldAlert className="w-3.5 h-3.5" /> Não conectado (mock)
                 </span>
               )}
             </div>
-            <span className="text-slate-500 text-[11px]">Tela Fixa Escritório</span>
+            <span className="text-slate-500 text-[11px]">Proxy server-side</span>
           </div>
 
-          {/* Campo Chave de API */}
+          {/* Campo Chave de API — vai ao backend, nunca volta */}
           <div className="space-y-1.5">
             <Label
               htmlFor="apiKey"
@@ -91,14 +101,20 @@ export const ApiConfigModal: React.FC = () => {
             <Input
               id="apiKey"
               type="password"
-              placeholder="Ex.: fc_live_9a8b7c6d5e4f3a2b1c0d..."
+              autoComplete="off"
+              placeholder={
+                config.conectado
+                  ? '•••••••• (já configurada — deixe em branco para manter)'
+                  : 'Cole aqui a chave da API do Field Control'
+              }
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
               className="bg-[#081120] border-[#1E3A5F] text-white placeholder:text-slate-500 focus-visible:ring-blue-500 focus-visible:border-blue-500 text-sm h-10"
             />
             <p className="text-[11px] text-slate-400">
-              Deixe em branco para continuar usando a visualização completa com dados mock
-              realistas.
+              A chave é armazenada apenas no servidor (coleção <code>configuracoes</code>) e é
+              enviada como <span className="font-mono text-blue-300">X-Api-Key</span> pelo proxy.
+              Nunca fica no navegador nem volta em nenhuma resposta.
             </p>
           </div>
 
@@ -110,14 +126,15 @@ export const ApiConfigModal: React.FC = () => {
             <Input
               id="userAgent"
               type="text"
-              placeholder="AppEscritorio/1.0"
+              autoComplete="off"
+              placeholder={USER_AGENT_PADRAO}
               value={userAgent}
               onChange={(e) => setUserAgent(e.target.value)}
               className="bg-[#081120] border-[#1E3A5F] text-white placeholder:text-slate-500 focus-visible:ring-blue-500 text-sm h-10"
             />
             <p className="text-[11px] text-slate-400">
               Identificador enviado no cabeçalho das requisições REST. Padrão:{' '}
-              <span className="font-mono text-blue-300">AppEscritorio/1.0</span>
+              <span className="font-mono text-blue-300">{USER_AGENT_PADRAO}</span>
             </p>
           </div>
 
@@ -135,6 +152,7 @@ export const ApiConfigModal: React.FC = () => {
               type="number"
               min={5}
               max={600}
+              inputMode="numeric"
               value={intervaloSegundos}
               onChange={(e) => setIntervaloSegundos(Number(e.target.value))}
               className="bg-[#081120] border-[#1E3A5F] text-white placeholder:text-slate-500 focus-visible:ring-blue-500 text-sm h-10"
@@ -144,6 +162,12 @@ export const ApiConfigModal: React.FC = () => {
               (recomendado: 30s).
             </p>
           </div>
+
+          {erro && (
+            <p className="text-xs text-red-400 bg-red-500/10 border border-red-500/30 rounded px-3 py-2">
+              {erro}
+            </p>
+          )}
 
           <DialogFooter className="pt-3 gap-2 sm:gap-0 border-t border-[#1E3A5F]">
             <Button
@@ -159,7 +183,13 @@ export const ApiConfigModal: React.FC = () => {
               disabled={salvando}
               className="bg-blue-600 hover:bg-blue-500 text-white font-semibold transition-colors"
             >
-              {salvando ? 'Salvando...' : 'Salvar e Conectar'}
+              {salvando ? (
+                <>
+                  <Loader2 className="w-4 h-4 mr-1 animate-spin" /> Salvando...
+                </>
+              ) : (
+                'Salvar e Conectar'
+              )}
             </Button>
           </DialogFooter>
         </form>

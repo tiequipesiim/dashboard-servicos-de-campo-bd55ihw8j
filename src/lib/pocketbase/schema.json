@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-11-17T14:33:12.483Z",
+  "generatedAt": "2026-12-17T11:28:02.356Z",
   "collections": [
     {
       "name": "users",
@@ -62,12 +62,6 @@
           "system": false
         },
         {
-          "name": "valor",
-          "type": "text",
-          "required": false,
-          "system": false
-        },
-        {
           "name": "created",
           "type": "autodate",
           "required": false,
@@ -80,6 +74,12 @@
           "required": false,
           "system": false,
           "autodateTriggers": ["onCreate", "onUpdate"]
+        },
+        {
+          "name": "config",
+          "type": "text",
+          "required": false,
+          "system": false
         }
       ],
       "indexes": ["CREATE UNIQUE INDEX idx_configuracoes_chave ON configuracoes (chave)"]

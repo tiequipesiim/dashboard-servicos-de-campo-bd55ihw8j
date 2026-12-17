@@ -8,8 +8,7 @@ import {
   useState,
 } from 'react'
 
-import useRealtime from '@/hooks/use-realtime'
-import { obterProvider, obterStatusConexao } from '@/services/fieldData'
+import { obterProvider, obterStatusConexao, USER_AGENT_PADRAO } from '@/services/fieldData'
 import type { ConfiguracaoConexao, FieldSnapshot } from '@/types/field'
 
 interface FieldDataContextValue {
@@ -25,7 +24,7 @@ interface FieldDataContextValue {
 
 const configInicial: ConfiguracaoConexao = {
   conectado: false,
-  user_agent: 'AppEscritorio/1.0',
+  user_agent: USER_AGENT_PADRAO,
   intervalo_segundos: 30,
   ultimo_sync: null,
 }
@@ -55,7 +54,11 @@ export function FieldDataProvider({ children }: { children: ReactNode }) {
   const [versaoAtualizacao, setVersaoAtualizacao] = useState(0)
 
   const atualizar = useCallback(async () => {
-    const provider = obterProvider(config.conectado)
+    // Com a chave salva, tenta o provider REAL (via proxy do backend); se o
+    // proxy estiver indisponível ou a chamada falhar, cai para o MOCK — o
+    // painel nunca quebra nem mostra erro visível.
+    const conectado = config.conectado
+    const provider = obterProvider(conectado)
     try {
       const [tecnicos, ordens, chamados, capacidade] = await Promise.all([
         provider.getTecnicos(dataSelecionada),
@@ -69,15 +72,39 @@ export function FieldDataProvider({ children }: { children: ReactNode }) {
         chamados,
         capacidade,
         atualizadoEm: new Date(),
-        modo: config.conectado ? 'conectado' : 'demonstracao',
+        modo: conectado ? 'conectado' : 'demonstracao',
       })
       setVersaoAtualizacao((atual) => atual + 1)
+    } catch (erro) {
+      if (conectado) {
+        const mock = obterProvider(false)
+        try {
+          const [tecnicos, ordens, chamados, capacidade] = await Promise.all([
+            mock.getTecnicos(dataSelecionada),
+            mock.getOrdensServico(dataSelecionada),
+            mock.getChamadosAbertos(),
+            mock.getCapacidade(),
+          ])
+          setSnapshot({
+            tecnicos,
+            ordens,
+            chamados,
+            capacidade,
+            atualizadoEm: new Date(),
+            modo: 'demonstracao',
+          })
+          setVersaoAtualizacao((atual) => atual + 1)
+        } catch {
+          // nem o mock funcionou: mantém o snapshot anterior
+        }
+      }
     } finally {
       setCarregando(false)
     }
   }, [config.conectado, dataSelecionada])
 
   const recarregarStatus = useCallback(async () => {
+    // Sincroniza o status da conexão automaticamente ao abrir a tela/painel.
     const status = await obterStatusConexao()
     setConfig(status)
   }, [])
@@ -95,11 +122,6 @@ export function FieldDataProvider({ children }: { children: ReactNode }) {
     )
     return () => window.clearInterval(timer)
   }, [atualizar, config.intervalo_segundos])
-
-  const aoVivo = useCallback(() => void atualizar(), [atualizar])
-  useRealtime('tecnicos', aoVivo, config.conectado)
-  useRealtime('ordens_servico', aoVivo, config.conectado)
-  useRealtime('chamados_abertos', aoVivo, config.conectado)
 
   const valor = useMemo(
     () => ({

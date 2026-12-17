@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useEffect, useState } from 'react'
 import { ConfiguracaoApi } from '@/types/fieldService'
-import { FieldServiceDataService } from '@/services/fieldServiceData'
+import { FieldServiceDataService, USER_AGENT_PADRAO } from '@/services/fieldServiceData'
 import { toast } from 'sonner'
 
 interface ConfigContextType {
@@ -9,6 +9,7 @@ interface ConfigContextType {
   openModal: () => void
   closeModal: () => void
   saveConfig: (data: Partial<ConfiguracaoApi>) => Promise<void>
+  atualizarStatus: () => Promise<void>
   dataSelecionada: Date
   setDataSelecionada: (data: Date) => void
   avancarDia: () => void
@@ -21,18 +22,22 @@ const ConfigContext = createContext<ConfigContextType | undefined>(undefined)
 export const ConfigProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [config, setConfig] = useState<ConfiguracaoApi>({
     apiKey: '',
-    userAgent: 'AppEscritorio/1.0',
+    userAgent: USER_AGENT_PADRAO,
     intervaloSegundos: 30,
     conectado: false,
   })
   const [isModalOpen, setIsModalOpen] = useState(false)
   const [dataSelecionada, setDataSelecionada] = useState<Date>(new Date())
 
+  // Sincroniza o status de conexão automaticamente ao abrir o painel.
   useEffect(() => {
-    FieldServiceDataService.getConfiguracao().then((cfg) => {
-      setConfig(cfg)
-    })
+    FieldServiceDataService.obterStatusConexao().then(setConfig)
   }, [])
+
+  const atualizarStatus = async () => {
+    const cfg = await FieldServiceDataService.obterStatusConexao()
+    setConfig(cfg)
+  }
 
   const openModal = () => setIsModalOpen(true)
   const closeModal = () => setIsModalOpen(false)
@@ -48,8 +53,8 @@ export const ConfigProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
       setIsModalOpen(false)
     } catch (err) {
-      toast.error('Erro ao salvar configurações.')
-      console.error(err)
+      toast.error(err instanceof Error ? err.message : 'Erro ao salvar configurações.')
+      throw err
     }
   }
 
@@ -81,6 +86,7 @@ export const ConfigProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         openModal,
         closeModal,
         saveConfig,
+        atualizarStatus,
         dataSelecionada,
         setDataSelecionada,
         avancarDia,
