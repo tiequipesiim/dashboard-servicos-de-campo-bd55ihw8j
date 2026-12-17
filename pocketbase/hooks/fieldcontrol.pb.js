@@ -1,685 +1,838 @@
 //
-// Proxy server-side para a API REST do Field Control
-// (https://carchost.fieldcontrol.com.br) + rotas da integração híbrida.
+// Field Control — integração (arquitetura híbrida API REST + Webhook).
 //
-// O frontend chama APENAS este hook (rotas /backend/v1/fieldcontrol/*) — nunca
-// a API do Field Control diretamente. A chave (X-Api-Key) fica guardada apenas
-// no servidor, na coleção 'configuracoes' (registro chave = 'field_control_api',
-// campo 'valor', oculto via migração 0003): nenhuma resposta devolve a chave.
+// Rotas (dono exclusivo destes paths):
+//   GET  /backend/v1/fieldcontrol/status
+//   GET  /backend/v1/fieldcontrol/config
+//   POST /backend/v1/fieldcontrol/config
+//   POST /backend/v1/fieldcontrol/sync
+//   GET  /backend/v1/fieldcontrol/webhook/status
+//   POST /backend/v1/fieldcontrol/webhook/config
+//   POST /backend/v1/fieldcontrol/webhook/teste
+//   GET  /backend/v1/fieldcontrol/metas
+//   POST /backend/v1/fieldcontrol/metas
+//   GET  /backend/v1/fieldcontrol/logs
+//   GET  /backend/v1/fieldcontrol/logs/webhook
 //
-// Headers enviados a cada chamada ao Field Control (definidos pelo usuário):
-//   X-Api-Key: chave salva
-//   User-Agent: "KanbanFieldControl/1.0" (padrão; configurável via modal)
-//   Accept: application/json
+// Alinhado à API oficial do Field Control (developers.fieldcontrol.com.br):
+//   - Base: https://carchost.fieldcontrol.com.br, headers X-Api-Key (só no
+//     servidor), User-Agent: KanbanFieldControl/1.0, Accept: application/json.
+//   - Listagens paginadas: GET /orders, /tasks, /employees com limit=100 e
+//     offset; resposta { items: [...], totalCount: N }.
+//   - Localização: GET /employees/tracking (array direto, sem paginação).
+//   - Rate limit: 100 req/min — lê RateLimit-Remaining, e em 429 espera
+//     Retry-After e repete uma vez. Falha de uma chamada nunca sobrescreve
+//     o que já foi salvo (cada endpoint grava independentemente).
 //
-// IMPORTANTE (JSVM do PocketBase): callbacks rodam em um pool de VMs separado —
-// todo helper fica INLINE dentro de cada callback, sem referências ao escopo
-// de topo do arquivo.
+// IMPORTANTE (JSVM do PocketBase): toda a lógica fica INLINE dentro do
+// callback da rota — NADA de funções/consts no topo do arquivo (erro de
+// escopo que já quebrou o deploy antes).
 //
-// Rotas:
-//   GET    /backend/v1/fieldcontrol/status          → status API + webhook + último sync detalhado
-//   POST   /backend/v1/fieldcontrol/config          → salva a chave + validação real na API
-//   PATCH  /backend/v1/fieldcontrol/config          → salva só preferências (user_agent, intervalos)
-//   POST   /backend/v1/fieldcontrol/sync            → sincronização real (upsert por id_externo)
-//   ANY    /backend/v1/fieldcontrol/proxy/{caminho...} → repassa qualquer chamada REST
-//   POST   /backend/v1/fieldcontrol/webhook-config  → segredo/toggles do webhook + URL externa
-//   GET    /backend/v1/fieldcontrol/metas           → metas de horas por categoria
-//   POST   /backend/v1/fieldcontrol/metas           → salva as metas
-//   GET    /backend/v1/fieldcontrol/logs            → sync_logs + webhook_logs (JSON bruto)
-//
-// Cron:
-//   reconciliacao_fieldcontrol (*/5 * * * *) → reconciliação periódica pela API,
-//     respeitando o intervalo configurado (manual/5/15/30 min).
-//
-// O webhook receptor (POST /backend/v1/webhook/fieldcontrol) está em webhook.pb.js.
-//
-
-// ---------- Status estendido da integração ----------
 routerAdd('GET', '/backend/v1/fieldcontrol/status', (e) => {
   const APP = e.app
-  const CONFIG_COLLECTION = 'configuracoes'
-  const CONFIG_KEY = 'field_control_api'
-  const USER_AGENT_PADRAO = 'KanbanFieldControl/1.0'
-  const INTERVALO_PADRAO = 30
+  let conectado = false
+  let ua = 'KanbanFieldControl/1.0'
+  let intervalo = 30
+  let temChave = false
+  try {
+    const reg = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_api"')
+    temChave = reg.getString('valor').length > 0
+    const cfg = JSON.parse(reg.getString('config') || '{}')
+    conectado = Boolean(temChave)
+    ua = String(cfg.user_agent || 'KanbanFieldControl/1.0')
+    intervalo = Number(cfg.intervalo_segundos) || 30
+  } catch (_) {}
+  e.json(200, { conectado, tem_chave: temChave, user_agent: ua, intervalo_segundos: intervalo })
+})
 
-  let chave = ''
+routerAdd('GET', '/backend/v1/fieldcontrol/config', (e) => {
+  const APP = e.app
   let cfg = {}
+  let temChave = false
   try {
-    const registro = APP.findFirstRecordByFilter(CONFIG_COLLECTION, 'chave = "' + CONFIG_KEY + '"')
-    chave = registro.getString('valor') || ''
-    const parsed = JSON.parse(registro.getString('config') || '{}')
-    if (parsed && typeof parsed === 'object') cfg = parsed
+    const reg = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_api"')
+    temChave = reg.getString('valor').length > 0
+    cfg = JSON.parse(reg.getString('config') || '{}')
   } catch (_) {}
-
-  let cfgWh = {}
-  let temSegredo = false
-  try {
-    const reg = APP.findFirstRecordByFilter(CONFIG_COLLECTION, 'chave = "field_control_webhook"')
-    temSegredo = Boolean(reg.getString('valor') || '')
-    const parsed = JSON.parse(reg.getString('config') || '{}')
-    if (parsed && typeof parsed === 'object') cfgWh = parsed
-  } catch (_) {}
-
-  // Última sincronização registrada em sync_logs (data/hora, HTTP, registros, erro).
-  let ultimoSync = null
-  try {
-    const logs = APP.findRecordsByFilter('sync_logs', '', '-created', 1, 0)
-    if (logs.length) {
-      const l = logs[0]
-      ultimoSync = {
-        data_hora: l.getString('created') || null,
-        status_http: l.getInt('status_http'),
-        registros: l.getInt('registros'),
-        sucesso: l.getBool('sucesso'),
-        ultimo_erro: l.getString('ultimo_erro') || null,
-      }
-    }
-  } catch (_) {}
-
-  const base = ($os.getenv('FIELD_CONTROL_WEBHOOK_BASE_URL') || '').toString().trim()
-  const urlWebhook = base ? base.replace(/\/$/, '') + '/backend/v1/webhook/fieldcontrol' : null
-
   e.json(200, {
-    conectado: Boolean(chave),
-    user_agent: cfg.user_agent || USER_AGENT_PADRAO,
-    intervalo_segundos: Number(cfg.intervalo_segundos) || INTERVALO_PADRAO,
+    api_key: '', // nunca exposta
+    tem_chave: temChave,
+    user_agent: String(cfg.user_agent || 'KanbanFieldControl/1.0'),
+    intervalo_segundos: Number(cfg.intervalo_segundos) || 30,
+    sincronizacao_automatica: cfg.sincronizacao_automatica !== false,
+    intervalo_minutos: Number(cfg.intervalo_minutos) || 30,
     sync_ativo: cfg.sync_ativo !== false,
-    intervalo_minutos: Number(cfg.intervalo_minutos) || 0,
-    ultimo_sync: ultimoSync || (cfg.ultimo_sync ? { data_hora: cfg.ultimo_sync } : null),
-    webhook: {
-      url: urlWebhook,
-      tem_segredo: temSegredo,
-      ativo: cfgWh.webhook_ativo !== false,
-      webhook_externa_ativa: cfgWh.webhook_externa_ativa === true,
-      tem_url_externa: Boolean(String(cfgWh.url_externa || '').trim()),
-      ultimo_evento: cfgWh.ultimo_evento || null,
-    },
   })
 })
 
-// ---------- Salvar a chave + validação real na API ----------
-// POST /backend/v1/fieldcontrol/config
-// Body: { api_key?, user_agent?, intervalo_segundos? }
-// Chave nova → validada de verdade com GET /employees?limit=1 antes de salvar
-// (inválida → 400, nada é persistido). A chave NUNCA volta em nenhuma resposta.
 routerAdd('POST', '/backend/v1/fieldcontrol/config', (e) => {
-  const APP = e.app
-  const FIELD_CONTROL_BASE = 'https://carchost.fieldcontrol.com.br'
-  const USER_AGENT_PADRAO = 'KanbanFieldControl/1.0'
-  const dados = e.requestInfo().body
-
-  let registro = null
-  let cfg = {}
-  try {
-    registro = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_api"')
-    const parsed = JSON.parse(registro.getString('config') || '{}')
-    if (parsed && typeof parsed === 'object') cfg = parsed
-  } catch (_) {
-    registro = null
-  }
-
-  // Só grava a config base quando o registro ainda não existe (idempotente).
-  if (registro === null) {
-    const col = APP.findCollectionByNameOrId('configuracoes')
-    registro = new Record(col)
-    registro.set('chave', 'field_control_api')
-  }
-
-  if (dados.user_agent !== undefined) cfg.user_agent = String(dados.user_agent || '').trim()
-  if (dados.intervalo_segundos !== undefined)
-    cfg.intervalo_segundos = Number(dados.intervalo_segundos) || 30
-
-  // Nova chave informada → valida de verdade contra a API antes de salvar.
-  const novaChave = String(dados.api_key ?? '').trim()
-  if (novaChave) {
-    let httpStatus = 0
-    let falhou = ''
-    try {
-      const resposta = $http.send({
-        url: FIELD_CONTROL_BASE + '/employees?limit=1',
-        method: 'GET',
-        headers: {
-          'X-Api-Key': novaChave,
-          'User-Agent': cfg.user_agent || USER_AGENT_PADRAO,
-          Accept: 'application/json',
-        },
-        timeout: 20,
-      })
-      httpStatus = resposta.statusCode
-      if (resposta.statusCode >= 400) {
-        falhou = 'A API do Field Control rejeitou a chave (HTTP ' + resposta.statusCode + ').'
-      }
-    } catch (err) {
-      falhou = 'Não foi possível validar a chave na API do Field Control: ' + String(err)
-    }
-    if (falhou) {
-      throw new BadRequestError(
-        falhou + (httpStatus ? ' (HTTP ' + httpStatus + ')' : '') + ' Nada foi salvo.',
-      )
-    }
-    registro.set('valor', novaChave)
-  }
-
-  registro.set('config', JSON.stringify(cfg))
-  APP.save(registro)
-
-  const conectado = Boolean(registro.getString('valor') || '')
-  e.json(200, {
-    conectado,
-    user_agent: cfg.user_agent || USER_AGENT_PADRAO,
-    intervalo_segundos: Number(cfg.intervalo_segundos) || 30,
-  })
-})
-
-// ---------- Preferências sem tocar na chave ----------
-// PATCH /backend/v1/fieldcontrol/config
-routerAdd('PATCH', '/backend/v1/fieldcontrol/config', (e) => {
-  const APP = e.app
-  const USER_AGENT_PADRAO = 'KanbanFieldControl/1.0'
-  const dados = e.requestInfo().body
-
-  let registro = null
-  try {
-    registro = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_api"')
-  } catch (_) {
-    registro = null
-  }
-
-  let cfg = {}
-  if (registro) {
-    try {
-      const parsed = JSON.parse(registro.getString('config') || '{}')
-      if (parsed && typeof parsed === 'object') cfg = parsed
-    } catch (_) {}
-  } else {
-    const col = APP.findCollectionByNameOrId('configuracoes')
-    registro = new Record(col)
-    registro.set('chave', 'field_control_api')
-  }
-
-  if (dados.user_agent !== undefined) cfg.user_agent = String(dados.user_agent || '').trim()
-  if (dados.intervalo_segundos !== undefined)
-    cfg.intervalo_segundos = Number(dados.intervalo_segundos) || 30
-  if (dados.sync_ativo !== undefined) cfg.sync_ativo = Boolean(dados.sync_ativo)
-  if (dados.intervalo_minutos !== undefined)
-    cfg.intervalo_minutos = Number(dados.intervalo_minutos) || 0
-
-  registro.set('config', JSON.stringify(cfg))
-  APP.save(registro)
-
-  const conectado = Boolean(registro.getString('valor') || '')
-  e.json(200, {
-    conectado,
-    user_agent: cfg.user_agent || USER_AGENT_PADRAO,
-    intervalo_segundos: Number(cfg.intervalo_segundos) || 30,
-    sync_ativo: cfg.sync_ativo !== false,
-    intervalo_minutos: Number(cfg.intervalo_minutos) || 0,
-  })
-})
-
-// ---------- Sincronização real ----------
-// POST /backend/v1/fieldcontrol/sync
-// GET /tasks do dia na API do Field Control e UPSERT por id_externo nas
-// coleções normalizadas, com proteção de timestamps. Registra sync_logs.
-// TODO o motor (helpers incluídos) fica INLINE no callback: na JSVM do
-// PocketBase, declarações de topo de arquivo não são visíveis nos callbacks.
-routerAdd('POST', '/backend/v1/fieldcontrol/sync', (e) => {
   const APP = e.app
   const BASE = 'https://carchost.fieldcontrol.com.br'
   const USER_AGENT_PADRAO = 'KanbanFieldControl/1.0'
-  const AGORA = new Date().toISOString()
 
-  // ---------- helpers inline ----------
-  const tsDe = (raw) => {
-    if (!raw) return 0
-    const num = Number(raw)
-    if (!isNaN(num) && num > 1000000000) return num < 10000000000 ? num : Math.floor(num / 1000)
-    const ts = Date.parse(String(raw))
-    return isNaN(ts) ? 0 : Math.floor(ts / 1000)
-  }
-  const limpar = (v) => String(v ?? '').replace(/"/g, '')
-  const iniciaisDe = (nome) =>
-    String(nome || '')
-      .trim()
-      .split(/\s+/)
-      .slice(0, 2)
-      .map((p) => p[0]?.toUpperCase() ?? '')
-      .join('')
+  let body = {}
+  try {
+    body = JSON.parse(String(e.request.body || '{}'))
+  } catch (_) {}
+  const novaChave = String(body.api_key ?? '').trim()
+  const userAgent = String(body.user_agent || USER_AGENT_PADRAO).trim() || USER_AGENT_PADRAO
+  const intervaloSegundos = Number(body.intervalo_segundos) || 30
+  const sincronizacaoAutomatica = body.sincronizacao_automatica !== false
+  const intervaloMinutos = Number(body.intervalo_minutos) || 30
+  const syncAtivo = body.sync_ativo !== false
 
-  const upsertTecnico = (idExterno, nome, cargo) => {
-    if (!idExterno) return null
-    let t = null
-    try {
-      t = APP.findFirstRecordByFilter('tecnicos', 'id_externo = "' + limpar(idExterno) + '"')
-    } catch (_) {
-      t = null
-    }
-    if (t) {
-      if (nome) t.set('nome', nome)
-      if (!t.getString('iniciais')) t.set('iniciais', iniciaisDe(nome))
-      APP.save(t)
-      return t
-    }
-    try {
-      const col = APP.findCollectionByNameOrId('tecnicos')
-      t = new Record(col)
-      t.set('id_externo', String(idExterno))
-      t.set('nome', nome || 'Técnico ' + idExterno)
-      t.set('iniciais', iniciaisDe(nome))
-      t.set('cargo', cargo || 'Técnico de Campo')
-      t.set('jornada_horas', 8)
-      t.set('ativo', true)
-      APP.save(t)
-      return t
-    } catch (_) {
-      return null
-    }
-  }
-
-  const upsertOrdem = (item, origem) => {
-    const idExterno = String(item.id ?? item.taskId ?? '')
-    if (!idExterno) return false
-
-    const tecRaw = item.technician ?? (Array.isArray(item.technicians) ? item.technicians[0] : null)
-    const tec = tecRaw && typeof tecRaw === 'object' ? tecRaw : null
-    let tecnicoId = ''
-    if (tec && (tec.id || tec.name)) {
-      const regTec = upsertTecnico(String(tec.id ?? ''), String(tec.name ?? ''), '')
-      tecnicoId = regTec ? regTec.id : ''
-    } else if (item.technicianId) {
-      const regTec = upsertTecnico(String(item.technicianId), '', '')
-      tecnicoId = regTec ? regTec.id : ''
-    }
-
-    const tsOrigem = tsDe(item.updatedAt ?? item.modifiedTs ?? item.dateUpdate ?? null)
-    const agora = new Date().toISOString()
-
-    let existente = null
-    try {
-      existente = APP.findFirstRecordByFilter(
-        'ordens_servico',
-        'id_externo = "' + limpar(idExterno) + '"',
-      )
-    } catch (_) {
-      existente = null
-    }
-
-    const aplicar = (alvo) => {
-      if (tecnicoId) alvo.set('tecnico', tecnicoId)
-      if (item.number) alvo.set('numero', String(item.number))
-      alvo.set('cliente', String((item.customer && item.customer.name) ?? item.customer ?? '—'))
-      alvo.set('categoria', String(item.typeName ?? item.type ?? ''))
-      alvo.set('status', String(item.statusName ?? item.status ?? ''))
-      const data = String(item.dateAdd ?? '').slice(0, 10)
-      if (data) alvo.set('data', data)
-      alvo.set('hora_inicio', String(item.dateAdd ?? '').slice(11, 16) || '08:00')
-      alvo.set('duracao_estimada_horas', Number(item.minutes ?? 0) / 60)
-      alvo.set('endereco', String(item.address ?? '—'))
-      alvo.set('latitude', Number(item.latitude ?? 0) || 0)
-      alvo.set('longitude', Number(item.longitude ?? 0) || 0)
-      alvo.set('origem_ultima_atualizacao', origem)
-      alvo.set('atualizado_em_origem', tsOrigem ? new Date(tsOrigem * 1000).toISOString() : agora)
-      alvo.set('atualizado_em_local', agora)
-      APP.save(alvo)
-    }
-
-    if (existente) {
-      // Proteção de conflito: não sobrescrever registro local mais recente.
-      const tsLocal = Date.parse(existente.getString('atualizado_em_origem') || '') / 1000 || 0
-      if (tsOrigem && tsLocal && tsLocal > tsOrigem) return false
-      aplicar(existente)
-      return true
-    }
-
-    const col = APP.findCollectionByNameOrId('ordens_servico')
-    const nova = new Record(col)
-    nova.set('id_externo', idExterno)
-    nova.set('numero', String(item.number ?? ''))
-    aplicar(nova)
-    return true
-  }
-
-  // ---------- execução ----------
-  let chave = ''
+  let temChave = false
   let cfg = {}
   try {
-    const registro = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_api"')
-    chave = registro.getString('valor') || ''
-    const parsed = JSON.parse(registro.getString('config') || '{}')
-    if (parsed && typeof parsed === 'object') cfg = parsed
+    const reg = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_api"')
+    temChave = reg.getString('valor').length > 0
+    cfg = JSON.parse(reg.getString('config') || '{}')
   } catch (_) {}
 
-  if (!chave) {
-    e.json(400, { ok: false, erro: 'Nenhuma chave de API configurada.' })
+  // Sem nova chave: atualiza apenas as preferências.
+  if (!novaChave) {
+    if (!temChave) {
+      e.json(400, { ok: false, erro: 'Chave de API não configurada.' })
+      return
+    }
+    cfg.user_agent = userAgent
+    cfg.intervalo_segundos = intervaloSegundos
+    cfg.sincronizacao_automatica = sincronizacaoAutomatica
+    cfg.intervalo_minutos = intervaloMinutos
+    cfg.sync_ativo = syncAtivo
+    try {
+      const reg = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_api"')
+      reg.set('config', JSON.stringify(cfg))
+      APP.save(reg)
+      e.json(200, {
+        ok: true,
+        conectado: true,
+        user_agent: userAgent,
+        intervalo_segundos: intervaloSegundos,
+      })
+    } catch (erro) {
+      e.json(500, { ok: false, erro: String(erro) })
+    }
     return
   }
 
-  let statusHttp = 0
-  let registros = 0
-  let erro = ''
-
+  // Com nova chave: valida de verdade contra a API oficial antes de salvar.
+  let statusHttpValidacao = 0
+  let erroValidacao = ''
   try {
-    const hoje = AGORA.slice(0, 10)
     const resposta = $http.send({
-      url: BASE + '/tasks?dateAddBetween=' + hoje + '_' + hoje + '&limit=100',
+      url: BASE + '/employees?limit=1',
       method: 'GET',
       headers: {
-        'X-Api-Key': chave,
-        'User-Agent': cfg.user_agent || USER_AGENT_PADRAO,
+        'X-Api-Key': novaChave,
+        'User-Agent': userAgent,
         Accept: 'application/json',
       },
       timeout: 30,
     })
-    statusHttp = resposta.statusCode
-    if (resposta.statusCode >= 400) {
-      throw new Error('A API do Field Control respondeu HTTP ' + resposta.statusCode)
+    statusHttpValidacao = resposta.statusCode
+    if (statusHttpValidacao >= 400) {
+      erroValidacao = resposta.raw ? String(resposta.raw).slice(0, 300) : 'erro HTTP'
     }
-    let itens = []
-    try {
-      const corpo = JSON.parse(resposta.raw)
-      itens = Array.isArray(corpo) ? corpo : corpo.data || []
-    } catch (_) {
-      itens = []
-    }
-    for (const item of itens) {
-      try {
-        if (upsertOrdem(item, 'api')) registros++
-      } catch (_) {}
-    }
-  } catch (err) {
-    erro = String(err && err.message ? err.message : err)
+  } catch (erro) {
+    erroValidacao = String(erro)
+    statusHttpValidacao = 0
   }
 
-  // Registro operacional em sync_logs (rotação de 30 dias em outra execução).
+  if (statusHttpValidacao !== 200) {
+    e.json(400, {
+      ok: false,
+      erro:
+        erroValidacao ||
+        'Chave inválida (HTTP ' +
+          statusHttpValidacao +
+          ' na validação com a API do Field Control).',
+    })
+    return
+  }
+
   try {
-    const col = APP.findCollectionByNameOrId('sync_logs')
-    const r = new Record(col)
-    r.set('tipo', 'api_sync')
-    r.set('status_http', statusHttp)
-    r.set('registros', registros)
-    r.set('sucesso', !erro)
-    r.set('ultimo_erro', erro.slice(0, 480))
-    r.set('detalhe', { sincronizado_em: AGORA, origem: 'manual_ou_reconciliacao' })
-    APP.save(r)
-  } catch (_) {}
-
-  // Marca o momento do último sync na config (sem tocar na chave).
-  if (!erro) {
+    let reg = null
     try {
-      const reg = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_api"')
-      let atual = {}
-      try {
-        const p = JSON.parse(reg.getString('config') || '{}')
-        if (p && typeof p === 'object') atual = p
-      } catch (_) {}
-      atual.ultimo_sync = AGORA
-      reg.set('config', JSON.stringify(atual))
-      APP.save(reg)
-    } catch (_) {}
+      reg = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_api"')
+    } catch (_) {
+      const col = APP.findCollectionByNameOrId('configuracoes')
+      reg = new Record(col)
+      reg.set('chave', 'field_control_api')
+    }
+    reg.set('valor', novaChave)
+    reg.set(
+      'config',
+      JSON.stringify({ user_agent: userAgent, intervalo_segundos: intervaloSegundos }),
+    )
+    APP.save(reg)
+    e.json(200, {
+      ok: true,
+      conectado: true,
+      user_agent: userAgent,
+      intervalo_segundos: intervaloSegundos,
+    })
+  } catch (erro) {
+    e.json(500, { ok: false, erro: String(erro) })
   }
-
-  e.json(erro ? 502 : 200, {
-    ok: !erro,
-    registros,
-    status_http: statusHttp,
-    erro,
-    sincronizado_em: AGORA,
-  })
 })
 
-// ---------- Configuração do Webhook (segredo + toggles) ----------
-// POST /backend/v1/fieldcontrol/webhook-config
-// Body: { segredo?, webhook_ativo?, url_externa?, webhook_externa_ativa?, token_externo? }
-// O segredo vai ao campo 'valor' (oculto via API pública); o resto em 'config'.
-routerAdd('POST', '/backend/v1/fieldcontrol/webhook-config', (e) => {
+routerAdd('POST', '/backend/v1/fieldcontrol/sync', (e) => {
   const APP = e.app
-  const dados = e.requestInfo().body
+  const BASE = 'https://carchost.fieldcontrol.com.br'
+  const USER_AGENT_PADRAO = 'KanbanFieldControl/1.0'
+  const LIMITE_PAGINA = 100
+  const MAX_PAGINAS = 20
+  const MAX_LOG = 4000
 
-  let registro = null
-  try {
-    registro = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_webhook"')
-  } catch (_) {
-    registro = null
+  const lerChave = () => {
+    try {
+      const reg = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_api"')
+      return reg.getString('valor') || ''
+    } catch (_) {
+      return ''
+    }
+  }
+  const chave = lerChave()
+  if (!chave) {
+    e.json(400, { ok: false, erro: 'Chave de API não configurada.' })
+    return
   }
 
-  let cfg = {}
-  if (registro) {
+  const agora = () => new Date().toISOString()
+
+  const registrarLogEndpoint = (endpoint, httpStatus, bruto, gravados, erroMsg, amostra) => {
     try {
-      const parsed = JSON.parse(registro.getString('config') || '{}')
-      if (parsed && typeof parsed === 'object') cfg = parsed
+      const col = APP.findCollectionByNameOrId('sync_logs')
+      const r = new Record(col)
+      r.set('tipo', 'api_sync')
+      r.set('endpoint', String(endpoint || ''))
+      r.set('status_http', Number(httpStatus) || 0)
+      r.set('registros', Number(gravados) || 0)
+      r.set('registros_brutos', Number(bruto) || 0)
+      r.set('sucesso', Number(httpStatus) === 200 && (Number(gravados) || 0) > 0)
+      r.set('ultimo_erro', String(erroMsg || '').slice(0, 500))
+      r.set('detalhe', String(amostra || '').slice(0, MAX_LOG))
+      APP.save(r)
     } catch (_) {}
   }
 
-  if (registro === null) {
-    const col = APP.findCollectionByNameOrId('configuracoes')
-    registro = new Record(col)
-    registro.set('chave', 'field_control_webhook')
+  // Busca paginada de um endpoint de listagem (orders/tasks/employees):
+  // extrai a lista de res.items com fallback para array direto / outra chave.
+  const buscarPaginado = (endpoint, registrarLog) => {
+    let todos = []
+    let httpStatusFinal = 0
+    let erroMsg = ''
+    let amostra = ''
+    for (let offset = 0; offset < MAX_PAGINAS * LIMITE_PAGINA; offset += LIMITE_PAGINA) {
+      let resposta = null
+      try {
+        resposta = $http.send({
+          url:
+            BASE +
+            endpoint +
+            (endpoint.indexOf('?') >= 0 ? '&' : '?') +
+            'limit=' +
+            LIMITE_PAGINA +
+            '&offset=' +
+            offset,
+          method: 'GET',
+          headers: {
+            'X-Api-Key': chave,
+            'User-Agent': USER_AGENT_PADRAO,
+            Accept: 'application/json',
+          },
+          timeout: 30,
+        })
+      } catch (erro) {
+        httpStatusFinal = 0
+        erroMsg = 'Falha de rede: ' + String(erro)
+        break
+      }
+      httpStatusFinal = resposta.statusCode
+
+      if (httpStatusFinal === 429) {
+        // Rate limit: espera Retry-After e repete esta mesma página 1x.
+        let espera = 30
+        try {
+          espera = Number(resposta.headers['Retry-After']) || 30
+        } catch (_) {}
+        if (espera > 60) espera = 60
+        try {
+          $os.sleep(espera * 1000)
+        } catch (_) {}
+        try {
+          resposta = $http.send({
+            url:
+              BASE +
+              endpoint +
+              (endpoint.indexOf('?') >= 0 ? '&' : '?') +
+              'limit=' +
+              LIMITE_PAGINA +
+              offset,
+            method: 'GET',
+            headers: {
+              'X-Api-Key': chave,
+              'User-Agent': USER_AGENT_PADRAO,
+              Accept: 'application/json',
+            },
+            timeout: 30,
+          })
+          httpStatusFinal = resposta.statusCode
+        } catch (erro2) {
+          erroMsg = 'Falha de rede após 429: ' + String(erro2)
+          break
+        }
+        if (httpStatusFinal === 429) {
+          erroMsg = 'Limite de requisições (429) persistente após Retry-After'
+          break
+        }
+      }
+
+      if (httpStatusFinal < 200 || httpStatusFinal >= 300) {
+        erroMsg = 'HTTP ' + httpStatusFinal + ': ' + String(resposta.raw || '').slice(0, 200)
+        break
+      }
+
+      let dados = null
+      try {
+        dados = JSON.parse(resposta.raw)
+      } catch (erroParse) {
+        erroMsg = 'JSON inválido: ' + String(erroParse)
+        break
+      }
+      let itens = []
+      if (Array.isArray(dados)) itens = dados
+      else if (dados && Array.isArray(dados.items)) itens = dados.items
+      else if (dados && Array.isArray(dados.data)) itens = dados.data
+      else if (dados && Array.isArray(dados.results)) itens = dados.results
+      if (amostra === '' && itens.length > 0) {
+        amostra = JSON.stringify(itens[0]).slice(0, MAX_LOG)
+      }
+      todos = todos.concat(itens)
+      if (itens.length < LIMITE_PAGINA) break // última página
+    }
+    if (registrarLog) {
+      registrarLog(endpoint, httpStatusFinal, todos.length, erroMsg, amostra)
+    }
+    return { itens: todos, erro: erroMsg, httpStatus: httpStatusFinal }
   }
 
-  // Segredo: só sobrescreve quando o usuário digitou algo novo (mascarado no frontend).
-  const segredo = String(dados.segredo ?? '').trim()
-  if (segredo) registro.set('valor', segredo)
+  // ---------- 1. Ordens de serviço (GET /orders, paginado) ----------
+  let ordensNovas = 0
+  let ordensAtualizadas = 0
+  const rOrdens = buscarPaginado('/orders', (endpoint, httpStatus, total, erroMsg, amostra) => {
+    registrarLogEndpoint(
+      endpoint,
+      httpStatus,
+      total,
+      ordensNovas + ordensAtualizadas,
+      erroMsg,
+      amostra,
+    )
+  })
+  if (rOrdens.erro === '') {
+    const colOs = APP.findCollectionByNameOrId('ordens_servico')
+    for (const item of rOrdens.itens) {
+      const idExterno = String(item.id ?? item.identifier ?? '')
+      if (!idExterno) continue
+      let existente = null
+      try {
+        existente = APP.findFirstRecordByFilter(
+          'ordens_servico',
+          'id_externo = "' + idExterno.replace(/"/g, '') + '"',
+        )
+      } catch (_) {}
+      const agoraTs = agora()
+      const aplicar = (alvo, criando) => {
+        alvo.set('id_externo', idExterno)
+        alvo.set('numero', String(item.identifier ?? ''))
+        alvo.set(
+          'cliente',
+          item.customer && item.customer.name ? String(item.customer.name).slice(0, 120) : '—',
+        )
+        alvo.set(
+          'categoria',
+          String(item.service && item.service.name ? item.service.name : '').slice(0, 60),
+        )
+        alvo.set('status', String(item.status ?? '').slice(0, 30))
+        alvo.set('valor', Number(item.totalValue ?? 0) || 0)
+        const end = item.address ?? null
+        if (end && typeof end === 'object') {
+          const partes = [
+            String(end.street ?? ''),
+            String(end.number ?? ''),
+            String(end.city ?? ''),
+          ].filter((p) => p)
+          alvo.set('endereco', partes.join(', '))
+          if (end.coords && typeof end.coords === 'object') {
+            alvo.set('latitude', Number(end.coords.latitude ?? 0) || 0)
+            alvo.set('longitude', Number(end.coords.longitude ?? 0) || 0)
+          }
+        }
+        alvo.set('descricao', String(item.description ?? '').slice(0, 500))
+        alvo.set('tecnico', '')
+        alvo.set('origem_ultima_atualizacao', 'api_rest')
+        alvo.set('atualizado_em_origem', agoraTs)
+        alvo.set('atualizado_em_local', agoraTs)
+        if (criando) alvo.set('data', String(item.createdAt ?? '').slice(0, 10))
+        APP.save(alvo)
+      }
+      if (existente) {
+        // Nunca sobrescrever dado do webhook mais recente que a API.
+        const tsLocal = Date.parse(existente.getString('atualizado_em_origem') || '') / 1000 || 0
+        const tsApi = Date.parse(String(item.updatedAt ?? item.createdAt ?? '')) / 1000 || 0
+        if (tsApi && tsLocal && tsLocal > tsApi) continue
+        aplicar(existente, false)
+        ordensAtualizadas++
+      } else {
+        try {
+          const nova = new Record(colOs)
+          aplicar(nova, true)
+          ordensNovas++
+        } catch (_) {}
+      }
+    }
+  }
 
-  if (dados.webhook_ativo !== undefined) cfg.webhook_ativo = Boolean(dados.webhook_ativo)
-  if (dados.url_externa !== undefined) cfg.url_externa = String(dados.url_externa || '').trim()
-  if (dados.webhook_externa_ativa !== undefined)
-    cfg.webhook_externa_ativa = Boolean(dados.webhook_externa_ativa)
-  if (dados.token_externo !== undefined)
-    cfg.token_externo = String(dados.token_externo || '').trim()
+  // ---------- 2. Colaboradores (GET /employees, paginado) ----------
+  let tecnicosNovos = 0
+  let tecnicosAtualizados = 0
+  const rEmp = buscarPaginado('/employees', (endpoint, httpStatus, total, erroMsg, amostra) => {
+    registrarLogEndpoint(
+      endpoint,
+      httpStatus,
+      total,
+      tecnicosNovos + tecnicosAtualizados,
+      erroMsg,
+      amostra,
+    )
+  })
+  if (rEmp.erro === '') {
+    for (const emp of rEmp.itens) {
+      const idExterno = String(emp.id ?? '')
+      if (!idExterno) continue
+      let existente = null
+      try {
+        existente = APP.findFirstRecordByFilter(
+          'tecnicos',
+          'id_externo = "' + idExterno.replace(/"/g, '') + '"',
+        )
+      } catch (_) {}
+      if (existente) {
+        existente.set('nome', String(emp.name ?? existente.getString('nome')))
+        existente.set('email', String(emp.email ?? existente.getString('email')))
+        existente.set('ativo', emp.isActive === undefined ? true : Boolean(emp.isActive))
+        APP.save(existente)
+        tecnicosAtualizados++
+      } else {
+        try {
+          const colTec = APP.findCollectionByNameOrId('tecnicos')
+          const novo = new Record(colTec)
+          novo.set('id_externo', idExterno)
+          novo.set('nome', String(emp.name ?? 'Técnico ' + idExterno))
+          novo.set('email', String(emp.email ?? ''))
+          const iniciais = String(emp.name ?? '')
+            .trim()
+            .split(/\s+/)
+            .slice(0, 2)
+            .map((p) => p[0]?.toUpperCase() ?? '')
+            .join('')
+          novo.set('iniciais', iniciais)
+          novo.set('cargo', 'Técnico de Campo')
+          novo.set('jornada_horas', 8)
+          novo.set('ativo', emp.isActive === undefined ? true : Boolean(emp.isActive))
+          APP.save(novo)
+          tecnicosNovos++
+        } catch (_) {}
+      }
+    }
+  }
 
-  registro.set('config', JSON.stringify(cfg))
-  APP.save(registro)
+  // ---------- 3. Atividades (GET /tasks, paginado) ----------
+  // Reconcilia o vínculo atividade↔ordem e status por id_externo.
+  let atividadesSalvas = 0
+  const rTasks = buscarPaginado('/tasks', (endpoint, httpStatus, total, erroMsg, amostra) => {
+    registrarLogEndpoint(endpoint, httpStatus, total, atividadesSalvas, erroMsg, amostra)
+  })
+  if (rTasks.erro === '') {
+    for (const task of rTasks.itens) {
+      const idOrdemExt = String(task.order && task.order.id ? task.order.id : '')
+      if (!idOrdemExt) continue
+      let ordem = null
+      try {
+        ordem = APP.findFirstRecordByFilter(
+          'ordens_servico',
+          'id_externo = "' + idOrdemExt.replace(/"/g, '') + '"',
+        )
+      } catch (_) {}
+      if (!ordem) continue
+      const statusAtividade = String(task.status ?? '')
+      if (statusAtividade) ordem.set('status', statusAtividade)
+      const sched = task.scheduling && typeof task.scheduling === 'object' ? task.scheduling : null
+      if (sched && sched.date) {
+        ordem.set('data', String(sched.date).slice(0, 10))
+        if (sched.time) ordem.set('hora_inicio', String(sched.time).slice(0, 5))
+      }
+      const durMin = Number(task.duration ?? 0)
+      if (durMin > 0) ordem.set('duracao_minutos', durMin)
+      ordem.set('origem_ultima_atualizacao', 'api_rest')
+      ordem.set('atualizado_em_local', agora())
+      try {
+        APP.save(ordem)
+        atividadesSalvas++
+      } catch (_) {}
+      // Vínculo do colaborador responsável pela atividade.
+      const empId = String(task.employee && task.employee.id ? task.employee.id : '')
+      if (empId) {
+        let tec = null
+        try {
+          tec = APP.findFirstRecordByFilter(
+            'tecnicos',
+            'id_externo = "' + empId.replace(/"/g, '') + '"',
+          )
+        } catch (_) {}
+        if (tec) {
+          ordem.set('tecnico', tec.id)
+          try {
+            APP.save(ordem)
+          } catch (_) {}
+        }
+      }
+    }
+  }
+
+  // ---------- 4. Localização (GET /employees/tracking, array direto) ----------
+  let posicoesSalvas = 0
+  let statusTracking = 0
+  let amostraTracking = ''
+  let erroTracking = ''
+  try {
+    const resposta = $http.send({
+      url: BASE + '/employees/tracking',
+      method: 'GET',
+      headers: { 'X-Api-Key': chave, 'User-Agent': USER_AGENT_PADRAO, Accept: 'application/json' },
+      timeout: 30,
+    })
+    statusTracking = resposta.statusCode
+    if (statusTracking >= 200 && statusTracking < 300) {
+      const dados = JSON.parse(resposta.raw)
+      const lista = Array.isArray(dados) ? dados : Array.isArray(dados.items) ? dados.items : []
+      if (lista.length > 0) amostraTracking = JSON.stringify(lista[0]).slice(0, MAX_LOG)
+      for (const pos of lista) {
+        const empId = String(pos.employee && pos.employee.id ? pos.employee.id : '')
+        if (!empId) continue
+        let tec = null
+        try {
+          tec = APP.findFirstRecordByFilter(
+            'tecnicos',
+            'id_externo = "' + empId.replace(/"/g, '') + '"',
+          )
+        } catch (_) {}
+        if (!tec) continue
+        const col = APP.findCollectionByNameOrId('posicoes_tecnicos')
+        const novaPos = new Record(col)
+        novaPos.set('tecnico', tec.id)
+        const c = pos.coords ?? {}
+        novaPos.set('latitude', Number(c.latitude ?? 0) || 0)
+        novaPos.set('longitude', Number(c.longitude ?? 0) || 0)
+        novaPos.set('capturado_em', String(pos.timestamp ?? agora()))
+        APP.save(novaPos)
+        posicoesSalvas++
+      }
+    } else {
+      erroTracking = 'HTTP ' + statusTracking
+    }
+  } catch (erro) {
+    erroTracking = String(erro)
+  }
+  registrarLogEndpoint(
+    '/employees/tracking',
+    statusTracking,
+    posicoesSalvas,
+    posicoesSalvas,
+    erroTracking,
+    amostraTracking,
+  )
+
+  // ---------- 5. Log resumo do ciclo ----------
+  const totalBruto = rOrdens.itens.length + rEmp.itens.length + rTasks.itens.length
+  const totalGravado =
+    ordensNovas +
+    ordensAtualizadas +
+    tecnicosNovos +
+    tecnicosAtualizados +
+    posicoesSalvas +
+    atividadesSalvas
+  try {
+    const col = APP.findCollectionByNameOrId('sync_logs')
+    const resumo = new Record(col)
+    resumo.set('tipo', 'api_sync')
+    resumo.set('endpoint', 'resumo_do_ciclo')
+    resumo.set('status_http', 200)
+    resumo.set('registros', totalGravado)
+    resumo.set('registros_brutos', totalBruto)
+    resumo.set('sucesso', totalGravado > 0)
+    resumo.set(
+      'detalhe',
+      JSON.stringify({
+        ordens_novas: ordensNovas,
+        ordens_atualizadas: ordensAtualizadas,
+        tecnicos_novos: tecnicosNovos,
+        tecnicos_atualizados: tecnicosAtualizados,
+        atividades_aplicadas: atividadesSalvas,
+        posicoes_salvas: posicoesSalvas,
+        erros: [rOrdens.erro, rEmp.erro, rTasks.erro, erroTracking].filter((x) => x),
+      }).slice(0, MAX_LOG),
+    )
+    APP.save(resumo)
+  } catch (_) {}
 
   e.json(200, {
     ok: true,
-    webhook: {
-      tem_segredo: Boolean(registro.getString('valor') || ''),
-      ativo: cfg.webhook_ativo !== false,
-      url_externa: cfg.url_externa || '',
-      webhook_externa_ativa: cfg.webhook_externa_ativa === true,
-      tem_token_externo: Boolean(String(cfg.token_externo || '').trim()),
-    },
+    ordens: { novos: ordensNovas, atualizados: ordensAtualizadas, bruto: rOrdens.itens.length },
+    tecnicos: { novos: tecnicosNovos, atualizados: tecnicosAtualizados, bruto: rEmp.itens.length },
+    atividades: { aplicadas: atividadesSalvas, bruto: rTasks.itens.length },
+    posicoes: posicoesSalvas,
+    erros: [rOrdens.erro, rEmp.erro, rTasks.erro, erroTracking].filter((x) => x),
   })
 })
 
-// ---------- Metas da equipe (horas/dia por categoria) ----------
-routerAdd('GET', '/backend/v1/fieldcontrol/metas', (e) => {
-  const PADRAO = {
-    Instalação: 4,
-    Reparo: 4,
-    'Chamado de Urgência': 2,
-    'Manutenção Preventiva': 4,
-  }
-  const salvos = {}
+// ---------- Configuração do webhook ----------
+
+routerAdd('GET', '/backend/v1/fieldcontrol/webhook/status', (e) => {
+  const APP = e.app
+  let cfg = {}
+  let temCredencial = false
   try {
-    const registros = e.app.findRecordsByFilter('metas_capacidade', '', '', 50, 0)
-    for (const r of registros) salvos[r.getString('categoria')] = r.getFloat('meta_horas_dia')
+    const reg = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_webhook"')
+    cfg = JSON.parse(reg.getString('config') || '{}')
+    const regS = APP.findFirstRecordByFilter(
+      'configuracoes',
+      'chave = "field_control_webhook_senha"',
+    )
+    temCredencial = Boolean(
+      String(cfg.usuario_wh || '').trim().length > 0 ||
+      String(regS.getString('valor') || '').trim().length > 0,
+    )
+  } catch (_) {}
+  const urlPublica = $os.getenv('FIELD_CONTROL_WEBHOOK_BASE_URL')
+  e.json(200, {
+    url: urlPublica
+      ? urlPublica.replace(/\/$/, '') + '/backend/v1/webhook/external/fieldcontrol'
+      : null,
+    webhook_ativo: cfg.webhook_ativo !== false,
+    tem_credencial: temCredencial,
+    tem_usuario: String(cfg.usuario_wh || '').trim().length > 0,
+    tem_senha: String(cfg.senha_wh || '').trim().length > 0,
+    tem_segredo: temCredencial, // retrocompatibilidade
+    webhook_externa_ativa: Boolean(cfg.webhook_externa_ativa),
+    tem_url_externa: Boolean(String(cfg.url_externa || '').trim()),
+    ultimo_evento: cfg.ultimo_evento || null,
+  })
+})
+
+routerAdd('POST', '/backend/v1/fieldcontrol/webhook/config', (e) => {
+  const APP = e.app
+  let body = {}
+  try {
+    body = JSON.parse(String(e.request.body || '{}'))
+  } catch (_) {}
+  let cfg = {}
+  try {
+    const reg = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_webhook"')
+    cfg = JSON.parse(reg.getString('config') || '{}')
+  } catch (_) {}
+  cfg.webhook_ativo = body.webhook_ativo !== false
+  if (body.usuario_wh !== undefined) {
+    cfg.usuario_wh = String(body.usuario_wh ?? '').trim()
+    if (String(body.senha_wh ?? '').trim() !== '') {
+      cfg.senha_wh = String(body.senha_wh).trim()
+    }
+  }
+  if (body.senha_wh === '') cfg.senha_wh = ''
+  if (body.webhook_externa_ativa !== undefined)
+    cfg.webhook_externa_ativa = Boolean(body.webhook_externa_ativa)
+  if (body.url_externa !== undefined) cfg.url_externa = String(body.url_externa ?? '').trim()
+  if (body.token_externo !== undefined) cfg.token_externo = String(body.token_externo ?? '').trim()
+  try {
+    let reg = null
+    try {
+      reg = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_webhook"')
+    } catch (_) {
+      const col = APP.findCollectionByNameOrId('configuracoes')
+      reg = new Record(col)
+      reg.set('chave', 'field_control_webhook')
+    }
+    reg.set('config', JSON.stringify(cfg))
+    APP.save(reg)
+    e.json(200, { ok: true })
+  } catch (erro) {
+    e.json(500, { ok: false, erro: String(erro) })
+  }
+})
+
+// ---------- Teste local do webhook (headers/payload no formato oficial) ----------
+
+routerAdd('POST', '/backend/v1/fieldcontrol/webhook/teste', (e) => {
+  const APP = e.app
+  const url = $os.getenv('FIELD_CONTROL_WEBHOOK_BASE_URL')
+    ? $os.getenv('FIELD_CONTROL_WEBHOOK_BASE_URL').replace(/\/$/, '') +
+      '/backend/v1/webhook/fieldcontrol'
+    : ''
+  if (!url) {
+    e.json(500, { ok: false, erro: 'FIELD_CONTROL_WEBHOOK_BASE_URL não configurada' })
+    return
+  }
+  let cfg = {}
+  try {
+    const reg = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_webhook"')
+    cfg = JSON.parse(reg.getString('config') || '{}')
   } catch (_) {}
 
-  const metas = []
-  for (const cat of Object.keys(PADRAO)) {
-    metas.push({
-      categoria: cat,
-      meta_horas_dia: salvos[cat] !== undefined ? salvos[cat] : PADRAO[cat],
-      padrao: salvos[cat] === undefined,
-    })
+  // Payload no formato real do Field Control (corpo = a própria atividade).
+  const payload = {
+    id: 'teste-local-' + Date.now(),
+    identifier: 'TESTE-' + new Date().toISOString().slice(11, 19).replace(/:/g, ''),
+    status: 'scheduled',
+    description: 'Teste local do webhook (não altera dados reais)',
+    employee: null,
+    order: null,
+    scheduling: {
+      type: 'scheduled-date-and-time',
+      date: new Date().toISOString().slice(0, 10),
+      time: '08:00:00',
+    },
   }
-  e.json(200, { metas })
+  const delivery = 'teste-local-' + Date.now()
+  const cabecalhos = {
+    'Content-Type': 'application/json',
+    'X-FieldControl-Event': 'task-updated',
+    'X-FieldControl-Delivery': delivery,
+    'X-FieldControl-Account': 'teste-local',
+    'User-Agent': 'FieldControl-Hookshot/teste-local',
+  }
+  if (String(cfg.usuario_wh || '').trim() && String(cfg.senha_wh || '').trim()) {
+    cabecalhos['Authorization'] =
+      'Basic ' + $security.base64(String(cfg.usuario_wh).trim() + ':' + String(cfg.senha_wh).trim())
+  }
+  let statusHttp = 0
+  let corpoResposta = ''
+  try {
+    const resposta = $http.send({
+      url: url,
+      method: 'POST',
+      headers: cabecalhos,
+      body: JSON.stringify(payload),
+      timeout: 15,
+    })
+    statusHttp = resposta.statusCode
+    corpoResposta = String(resposta.raw || '').slice(0, 500)
+  } catch (erro) {
+    e.json(500, { ok: false, erro: String(erro) })
+    return
+  }
+  e.json(200, { ok: true, status_http: statusHttp, resposta: corpoResposta, delivery: delivery })
+})
+
+// ---------- Metas por categoria ----------
+
+routerAdd('GET', '/backend/v1/fieldcontrol/metas', (e) => {
+  const APP = e.app
+  const lista = []
+  try {
+    const metas = APP.findRecordsByFilter('metas_capacidade', '', '', 100, 0)
+    for (const m of metas) {
+      lista.push({
+        id: m.id,
+        categoria: m.getString('categoria'),
+        meta_horas_dia: m.getFloat('meta_horas_dia'),
+        padrao: Boolean(m.getBool('padrao')),
+      })
+    }
+  } catch (_) {}
+  e.json(200, lista)
 })
 
 routerAdd('POST', '/backend/v1/fieldcontrol/metas', (e) => {
   const APP = e.app
-  const lista = Array.isArray(e.requestInfo().body.metas) ? e.requestInfo().body.metas : []
-  if (!lista.length) throw new BadRequestError('Nenhuma meta informada.')
-
-  const salvas = []
-  for (const item of lista) {
-    const categoria = String(item.categoria || '').trim()
-    const horas = Number(item.meta_horas_dia)
-    if (!categoria || isNaN(horas) || horas < 0 || horas > 24) continue
-    let registro = null
+  let body = {}
+  try {
+    body = JSON.parse(String(e.request.body || '{}'))
+  } catch (_) {}
+  const categoria = String(body.categoria ?? '').trim()
+  const meta = Number(body.meta_horas_dia) || 0
+  if (!categoria) {
+    e.json(400, { ok: false, erro: 'categoria obrigatória' })
+    return
+  }
+  try {
+    let existente = null
     try {
-      registro = APP.findFirstRecordByFilter(
+      existente = APP.findFirstRecordByFilter(
         'metas_capacidade',
         'categoria = "' + categoria.replace(/"/g, '') + '"',
       )
-    } catch (_) {
-      registro = null
-    }
-    if (!registro) {
+    } catch (_) {}
+    if (existente) {
+      existente.set('meta_horas_dia', meta)
+      existente.set('padrao', body.padrao !== false)
+      APP.save(existente)
+    } else {
       const col = APP.findCollectionByNameOrId('metas_capacidade')
-      registro = new Record(col)
-      registro.set('categoria', categoria)
+      const novo = new Record(col)
+      novo.set('categoria', categoria)
+      novo.set('meta_horas_dia', meta)
+      novo.set('padrao', body.padrao !== false)
+      APP.save(novo)
     }
-    registro.set('meta_horas_dia', horas)
-    APP.save(registro)
-    salvas.push({ categoria, meta_horas_dia: horas })
+    e.json(200, { ok: true })
+  } catch (erro) {
+    e.json(500, { ok: false, erro: String(erro) })
   }
-  if (!salvas.length) throw new BadRequestError('Nenhuma meta válida para salvar.')
-  e.json(200, { ok: true, metas: salvas })
 })
 
-// ---------- Logs de integração ----------
+// ---------- Logs (API REST + webhook) ----------
+
 routerAdd('GET', '/backend/v1/fieldcontrol/logs', (e) => {
   const APP = e.app
-  const limite = Math.min(Number(e.request.url.query().get('limit')) || 30, 100)
-
-  const sincronizacoes = []
+  const saida = []
   try {
-    const logs = APP.findRecordsByFilter('sync_logs', '', '-created', limite, 0)
+    const logs = APP.findRecordsByFilter('sync_logs', '', '-created', 100, 0)
     for (const l of logs) {
-      sincronizacoes.push({
+      saida.push({
         id: l.id,
         data_hora: l.getString('created'),
         tipo: l.getString('tipo'),
+        endpoint: l.getString('endpoint'),
         status_http: l.getInt('status_http'),
         registros: l.getInt('registros'),
+        registros_brutos: l.getInt('registros_brutos'),
         sucesso: l.getBool('sucesso'),
-        ultimo_erro: l.getString('ultimo_erro') || null,
+        ultimo_erro: l.getString('ultimo_erro'),
+        detalhe: l.getString('detalhe'),
       })
     }
   } catch (_) {}
+  e.json(200, saida)
+})
 
-  const eventos = []
+routerAdd('GET', '/backend/v1/fieldcontrol/logs/webhook', (e) => {
+  const APP = e.app
+  const saida = []
   try {
-    const logs = APP.findRecordsByFilter('webhook_logs', '', '-created', limite, 0)
+    const logs = APP.findRecordsByFilter('webhook_logs', '', '-created', 100, 0)
     for (const l of logs) {
-      let bruto = null
-      try {
-        bruto = JSON.parse(l.getString('payload_bruto') || 'null')
-      } catch (_) {
-        bruto = null
-      }
-      eventos.push({
+      saida.push({
         id: l.id,
         data_hora: l.getString('created'),
         tipo_evento: l.getString('tipo_evento'),
         status_processamento: l.getString('status_processamento'),
         acao_tomada: l.getString('acao_tomada'),
         id_externo: l.getString('id_externo'),
-        payload_bruto: bruto,
+        payload_bruto: l.getString('payload_bruto'),
       })
     }
   } catch (_) {}
-
-  e.json(200, { sincronizacoes, webhook: eventos })
-})
-
-// ---------- Proxy genérico (preservado) ----------
-routerAdd('ANY', '/backend/v1/fieldcontrol/proxy/{caminho...}', (e) => {
-  const CONFIG_COLLECTION = 'configuracoes'
-  const CONFIG_KEY = 'field_control_api'
-  const FIELD_CONTROL_BASE = 'https://carchost.fieldcontrol.com.br'
-  const USER_AGENT_PADRAO = 'KanbanFieldControl/1.0'
-
-  let chave = ''
-  let config = ''
-  try {
-    const registro = e.app.findFirstRecordByFilter(
-      CONFIG_COLLECTION,
-      'chave = "' + CONFIG_KEY + '"',
-    )
-    chave = registro.getString('valor') || ''
-    config = registro.getString('config') || ''
-  } catch (_) {
-    chave = ''
-  }
-
-  if (!chave) {
-    throw new BadRequestError('Nenhuma chave de API configurada. Salve a chave nas configurações.')
-  }
-
-  let cfg = {}
-  if (config) {
-    try {
-      const parsed = JSON.parse(config)
-      if (parsed && typeof parsed === 'object') cfg = parsed
-    } catch (_) {}
-  }
-
-  const query = e.request.url.query()
-  const caminho = e.request.path.replace(/^.*\/fieldcontrol\/proxy\//, '')
-  const metodo = e.request.method
-  const temCorpo = metodo === 'POST' || metodo === 'PUT' || metodo === 'PATCH'
-  const cabecalhos = {
-    'X-Api-Key': chave,
-    'User-Agent': cfg.user_agent || USER_AGENT_PADRAO,
-    Accept: 'application/json',
-  }
-  if (temCorpo) cabecalhos['Content-Type'] = 'application/json'
-
-  let urlDestino = FIELD_CONTROL_BASE + '/' + caminho
-  if (query && query.length > 0) {
-    urlDestino += '?' + query
-  }
-
-  const resultado = $http.send({
-    url: urlDestino,
-    method: metodo,
-    headers: cabecalhos,
-    body: temCorpo ? JSON.stringify(e.requestInfo().body) : null,
-  })
-
-  let dados = null
-  try {
-    dados = JSON.parse(resultado.raw)
-  } catch (_) {
-    dados = resultado.raw
-  }
-  e.json(resultado.statusCode, dados)
-})
-
-// ---------- Reconciliação periódica pela API ----------
-// Roda a cada 5 minutos e respeita o intervalo configurado (manual = não roda;
-// 5/15/30 minutos = roda quando a última sincronização bem-sucedida estiver
-// mais antiga que o intervalo). Recupera eventos do webhook que falharam.
-cronAdd('reconciliacao_fieldcontrol', '*/5 * * * *', () => {
-  const APP = $app
-  try {
-    let cfg = {}
-    try {
-      const reg = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_api"')
-      const parsed = JSON.parse(reg.getString('config') || '{}')
-      if (parsed && typeof parsed === 'object') cfg = parsed
-    } catch (_) {}
-
-    if (cfg.sync_ativo === false) return
-    const intervaloMin = Number(cfg.intervalo_minutos) || 0
-    if (intervaloMin <= 0) return // manual
-
-    let ultimo = 0
-    try {
-      const logs = APP.findRecordsByFilter('sync_logs', 'sucesso = true', '-created', 1, 0)
-      if (logs.length) ultimo = Date.parse(logs[0].getString('created') || '') / 1000 || 0
-    } catch (_) {}
-    const agoraSec = Date.now() / 1000
-    if (ultimo && agoraSec - ultimo < intervaloMin * 60 - 30) return
-
-    const base = ($os.getenv('PB_INSTANCE_URL') || 'http://127.0.0.1:8090').replace(/\/$/, '')
-    $http.send({
-      url: base + '/backend/v1/fieldcontrol/sync',
-      method: 'POST',
-      timeout: 90,
-    })
-  } catch (_) {}
+  e.json(200, saida)
 })

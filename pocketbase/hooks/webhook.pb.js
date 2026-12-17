@@ -3,22 +3,20 @@
 //
 // Rota pública: POST /backend/v1/webhook/fieldcontrol
 //
-// Fluxo "webhook avisa, API confirma e enriquece":
-//   1. Valida o segredo/token (header X-Webhook-Token, X-Api-Key ou ?token=)
-//      quando um segredo está configurado → 401 quando inválido.
-//   2. Registra o evento bruto em webhook_logs (payload limitado a 8 KB).
-//   3. Responde HTTP 200 imediatamente para o Field Control (sem timeouts e
-//      reenvios em loop); o processamento acontece depois de salvar o log,
-//      de forma enxuta e tolerante a falhas.
-//   4. Upsert por id_externo com proteção de timestamps (nunca duplica OS e
-//      nunca sobrescreve um registro mais recente vindo da API).
-//   5. Payload parcial → busca os detalhes do registro na API REST configurada
-//      (proxy server-side) antes de salvar.
-//   6. Evento não reconhecido → webhook_logs com status "pendente_mapeamento"
-//      (a reconciliação periódica pela API recupera o dado depois).
-//   7. Debounce/agrupamento: eventos do mesmo id_externo em até 10s não
-//      disparam buscas repetidas na API.
-//   8. URL de webhook externa ativa → encaminha o evento consolidado (Make/n8n).
+// Alinhado à API oficial (developers.fieldcontrol.com.br/guides/webhooks):
+//   - X-FieldControl-Event: order-created, order-updated, task-created,
+//     task-updated, task-start-route, task-route-started, task-started,
+//     task-completed, task-reported, employee-created, ticket-* …
+//   - X-FieldControl-Delivery: identificador único do envio (idempotência —
+//     um delivery já registrado em webhook_logs não é reprocessado).
+//   - X-FieldControl-Account: identificador da conta (auditoria no log).
+//   - Autenticação: HTTP Basic (usuário/senha configurados no modal) —
+//     quando configurados, chamada sem Authorization: Basic responde 401;
+//     quando vazios, aceita sem autenticação.
+//
+// O corpo é o próprio recurso, no mesmo formato da API: em task-* vem a
+// atividade, em order-* vem a ordem de serviço. O ID pode vir em body.id,
+// body.identifier ou aninhado (body.order.id / body.task.id).
 //
 // IMPORTANTE (JSVM do PocketBase): todo helper fica INLINE no callback, sem
 // referências ao escopo de topo do arquivo (pool de VMs).
@@ -53,14 +51,22 @@ routerAdd('POST', '/backend/v1/webhook/fieldcontrol', (e) => {
 
   const lerConfigWebhook = () => {
     let cfg = {}
-    let segredo = ''
+    let usuario = ''
+    let senha = ''
     try {
       const reg = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_webhook"')
-      segredo = reg.getString('valor') || ''
+      usuario = reg.getString('valor') || ''
       const parsed = JSON.parse(reg.getString('config') || '{}')
       if (parsed && typeof parsed === 'object') cfg = parsed
     } catch (_) {}
-    return { cfg, segredo }
+    try {
+      const regS = APP.findFirstRecordByFilter(
+        'configuracoes',
+        'chave = "field_control_webhook_senha"',
+      )
+      senha = regS.getString('valor') || ''
+    } catch (_) {}
+    return { cfg, usuario, senha }
   }
 
   const lerChaveApi = () => {
@@ -72,7 +78,7 @@ routerAdd('POST', '/backend/v1/webhook/fieldcontrol', (e) => {
     }
   }
 
-  const upsertTecnico = (idExterno, nome, cargo) => {
+  const upsertTecnico = (idExterno, nome, ativo) => {
     if (!idExterno) return null
     let t = null
     try {
@@ -82,6 +88,7 @@ routerAdd('POST', '/backend/v1/webhook/fieldcontrol', (e) => {
     }
     if (t) {
       if (nome) t.set('nome', nome)
+      if (ativo !== null) t.set('ativo', Boolean(ativo))
       if (!t.getString('iniciais')) t.set('iniciais', iniciaisDe(nome))
       APP.save(t)
       return t
@@ -92,9 +99,9 @@ routerAdd('POST', '/backend/v1/webhook/fieldcontrol', (e) => {
       t.set('id_externo', String(idExterno))
       t.set('nome', nome || 'Técnico ' + idExterno)
       t.set('iniciais', iniciaisDe(nome))
-      t.set('cargo', cargo || 'Técnico de Campo')
+      t.set('cargo', 'Técnico de Campo')
       t.set('jornada_horas', 8)
-      t.set('ativo', true)
+      t.set('ativo', ativo === null ? true : Boolean(ativo))
       APP.save(t)
       return t
     } catch (_) {
@@ -102,68 +109,20 @@ routerAdd('POST', '/backend/v1/webhook/fieldcontrol', (e) => {
     }
   }
 
-  // Campos essenciais que o payload precisa trazer para prescindir da API.
-  const payloadCompleto = (item) => {
-    const temHorario = Boolean(String(item.dateAdd ?? item.data ?? item.startTime ?? '').trim())
-    const temDuracao =
-      Number(item.minutes ?? item.duracaoMinutos ?? 0) > 0 ||
-      Boolean(String(item.duration ?? '').trim())
-    const temCategoria = Boolean(String(item.typeName ?? item.type ?? item.categoria ?? '').trim())
-    const temTecnico = Boolean(
-      (item.technician && (item.technician.id || item.technician.name)) ||
-      item.technicianId ||
-      (Array.isArray(item.technicians) && item.technicians.length),
-    )
-    const temCoord =
-      (Number(item.latitude ?? 0) || 0) !== 0 && (Number(item.longitude ?? 0) || 0) !== 0
-    return temHorario && temDuracao && temCategoria && temTecnico && temCoord
-  }
-
-  // Busca os detalhes completos do registro na API REST do Field Control
-  // (enriquecimento do payload parcial).
-  const enriquecerViaApi = (idExterno) => {
-    const chave = lerChaveApi()
-    if (!chave) return null
-    try {
-      const resposta = $http.send({
-        url:
-          BASE + '/tasks/' + encodeURIComponent(String(idExterno)) + '?include=technician,customer',
-        method: 'GET',
-        headers: {
-          'X-Api-Key': chave,
-          'User-Agent': USER_AGENT_PADRAO,
-          Accept: 'application/json',
-        },
-        timeout: 20,
-      })
-      if (resposta.statusCode >= 400) return null
-      const corpo = JSON.parse(resposta.raw)
-      if (corpo && typeof corpo === 'object' && !Array.isArray(corpo)) {
-        return corpo.data && typeof corpo.data === 'object' ? corpo.data : corpo
-      }
-      return null
-    } catch (_) {
-      return null
-    }
-  }
-
-  // Upsert por id_externo com proteção de timestamps. Retorna a ação tomada.
+  // Upsert da ordem de serviço no formato da API oficial do Field Control.
   const upsertOrdem = (item, origem) => {
-    const idExterno = String(item.id ?? item.taskId ?? item.osId ?? '')
+    const idExterno = String(item.id ?? item.identifier ?? '')
     if (!idExterno) return { acao: 'ignorado', motivo: 'sem id_externo' }
 
-    const tecRaw = item.technician ?? (Array.isArray(item.technicians) ? item.technicians[0] : null)
-    const tec = tecRaw && typeof tecRaw === 'object' ? tecRaw : null
+    // Colaborador responsável (employee.id, formato oficial).
+    const emp = item.employee && typeof item.employee === 'object' ? item.employee : null
     let tecnicoId = ''
-    if (tec && (tec.id || tec.name)) {
-      const regTec = upsertTecnico(String(tec.id ?? ''), String(tec.name ?? ''), '')
-      tecnicoId = regTec ? regTec.id : ''
-    } else if (item.technicianId) {
-      const regTec = upsertTecnico(String(item.technicianId), '', '')
+    if (emp && emp.id) {
+      const regTec = upsertTecnico(String(emp.id), String(emp.name ?? ''), null)
       tecnicoId = regTec ? regTec.id : ''
     }
 
-    const tsOrigem = tsDe(item.updatedAt ?? item.modifiedTs ?? item.dateUpdate ?? null)
+    const tsOrigem = tsDe(item.updatedAt ?? item.createdAt ?? null)
     const agora = new Date().toISOString()
 
     let existente = null
@@ -176,20 +135,31 @@ routerAdd('POST', '/backend/v1/webhook/fieldcontrol', (e) => {
       existente = null
     }
 
-    const aplicar = (alvo, novo) => {
-      const tecAtual = alvo.getString('tecnico') || ''
+    const aplicar = (alvo) => {
       if (tecnicoId) alvo.set('tecnico', tecnicoId)
-      if (novo.number) alvo.set('numero', String(novo.number))
-      alvo.set('cliente', String((novo.customer && novo.customer.name) ?? novo.customer ?? '—'))
-      alvo.set('categoria', String(novo.typeName ?? novo.type ?? ''))
-      alvo.set('status', String(novo.statusName ?? novo.status ?? ''))
-      const data = String(novo.dateAdd ?? '').slice(0, 10)
-      if (data) alvo.set('data', data)
-      alvo.set('hora_inicio', String(novo.dateAdd ?? '').slice(11, 16) || '08:00')
-      alvo.set('duracao_estimada_horas', Number(novo.minutes ?? 0) / 60)
-      alvo.set('endereco', String(novo.address ?? '—'))
-      alvo.set('latitude', Number(novo.latitude ?? 0) || 0)
-      alvo.set('longitude', Number(novo.longitude ?? 0) || 0)
+      if (item.identifier) alvo.set('numero', String(item.identifier))
+      const desc = String(item.description ?? '')
+      alvo.set('cliente', desc ? desc.slice(0, 120) : '—')
+      alvo.set('categoria', String(item.service && item.service.name ? item.service.name : ''))
+      alvo.set('status', String(item.status ?? ''))
+      if (item.deadlineAt) {
+        const data = String(item.deadlineAt).slice(0, 10)
+        if (data) alvo.set('data', data)
+      }
+      const end = item.address ?? null
+      if (end && typeof end === 'object') {
+        const partes = [
+          String(end.street ?? ''),
+          String(end.number ?? ''),
+          String(end.neighborhood ?? ''),
+          String(end.city ?? ''),
+        ].filter((p) => p)
+        if (partes.length) alvo.set('endereco', partes.join(', '))
+        if (end.coords && typeof end.coords === 'object') {
+          alvo.set('latitude', Number(end.coords.latitude ?? 0) || 0)
+          alvo.set('longitude', Number(end.coords.longitude ?? 0) || 0)
+        }
+      }
       alvo.set('origem_ultima_atualizacao', origem)
       alvo.set('atualizado_em_origem', tsOrigem ? new Date(tsOrigem * 1000).toISOString() : agora)
       alvo.set('atualizado_em_local', agora)
@@ -201,15 +171,15 @@ routerAdd('POST', '/backend/v1/webhook/fieldcontrol', (e) => {
       if (tsOrigem && tsLocal && tsLocal > tsOrigem) {
         return { acao: 'ignorado', motivo: 'registro local mais recente (proteção de conflito)' }
       }
-      aplicar(existente, item)
+      aplicar(existente)
       return { acao: 'atualizado' }
     }
 
     const col = APP.findCollectionByNameOrId('ordens_servico')
     const nova = new Record(col)
     nova.set('id_externo', idExterno)
-    nova.set('numero', String(item.number ?? ''))
-    aplicar(nova, item)
+    nova.set('numero', String(item.identifier ?? ''))
+    aplicar(nova)
     return { acao: 'criado' }
   }
 
@@ -254,25 +224,9 @@ routerAdd('POST', '/backend/v1/webhook/fieldcontrol', (e) => {
     } catch (_) {}
   }
 
-  const extrairTipoEvento = (body) => {
-    for (const c of ['event', 'eventType', 'type', 'action', 'status']) {
-      if (typeof body[c] === 'string' && body[c]) return body[c]
-    }
-    return 'desconhecido'
-  }
-
-  const extrairItem = (body) => {
-    for (const c of ['task', 'data', 'activity', 'os', 'record']) {
-      const v = body[c]
-      if (v && typeof v === 'object' && !Array.isArray(v)) return v
-    }
-    if (body.id && typeof body === 'object') return body
-    return null
-  }
-
   // ---------- execução ----------
 
-  const { cfg: cfgWh, segredo } = lerConfigWebhook()
+  const { cfg: cfgWh, usuario, senha } = lerConfigWebhook()
 
   // Webhook desativado por toggle (sem apagar as configurações).
   if (cfgWh.webhook_ativo === false) {
@@ -280,20 +234,65 @@ routerAdd('POST', '/backend/v1/webhook/fieldcontrol', (e) => {
     return
   }
 
-  // Validação do segredo/token na entrada.
-  if (segredo) {
-    const recebido =
-      String(e.request.header.get('X-Webhook-Token') || '').trim() ||
-      String(e.request.header.get('X-Api-Key') || '').trim() ||
-      String(e.request.url.query().get('token') || '').trim()
-    if (!recebido || recebido !== segredo) {
+  // ---------- Autenticação HTTP Basic (opcional) ----------
+  // Com usuário e senha configurados: Authorization: Basic válido obrigatório
+  // (401 caso contrário). Vazios: aceita sem autenticação.
+  const headersRecebidos = {}
+  try {
+    for (const [k, v] of e.request.header) headersRecebidos[String(k).toLowerCase()] = String(v)
+  } catch (_) {}
+  const headerEvent = String(
+    headersRecebidos['x-fieldcontrol-event'] ?? e.request.header.get('X-FieldControl-Event') ?? '',
+  ).trim()
+  const headerDelivery = String(
+    headersRecebidos['x-fieldcontrol-delivery'] ??
+      e.request.header.get('X-FieldControl-Delivery') ??
+      '',
+  ).trim()
+  const headerAccount = String(
+    headersRecebidos['x-fieldcontrol-account'] ??
+      e.request.header.get('X-FieldControl-Account') ??
+      '',
+  ).trim()
+
+  if (usuario && senha) {
+    const autorizacao = String(headersRecebidos['authorization'] ?? '').trim()
+    let valido = false
+    if (autorizacao.toLowerCase().startsWith('basic ')) {
+      const codificado = autorizacao.slice(6).trim()
+      const esperado = usuario + ':' + senha
+      try {
+        // Base64 da JSVM: decodificação manual (charset padrão).
+        const ALFABETO = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+        let bits = 0
+        let acumulado = 0
+        let saida = ''
+        for (const ch of codificado) {
+          if (ch === '=') break
+          const idx = ALFABETO.indexOf(ch)
+          if (idx < 0) continue
+          acumulado = (acumulado << 6) | idx
+          bits += 6
+          if (bits >= 8) {
+            bits -= 8
+            saida += String.fromCharCode((acumulado >> bits) & 0xff)
+          }
+        }
+        valido = saida === esperado
+      } catch (_) {
+        valido = false
+      }
+    }
+    if (!valido) {
       registrarLog({
         tipo_evento: 'rejeitado',
         status: 'erro_autenticacao',
-        acao: 'Token/segredo ausente ou inválido',
+        acao:
+          'Basic Auth ausente ou inválido' +
+          (headerDelivery ? ' (delivery ' + headerDelivery.slice(0, 60) + ')' : ''),
         bruto: '',
       })
-      e.json(401, { ok: false, erro: 'token_invalido' })
+      e.json(401, { ok: false, erro: 'autenticacao_invalida' })
       return
     }
   }
@@ -308,117 +307,257 @@ routerAdd('POST', '/backend/v1/webhook/fieldcontrol', (e) => {
     body = {}
   }
 
-  const tipoEvento = extrairTipoEvento(body)
-  const item = extrairItem(body)
-
-  // ---------- teste local (não altera dados reais) ----------
-  if (body.teste === true || tipoEvento === 'teste' || tipoEvento === 'test') {
+  // ---------- Teste local (simulado — nenhum dado real alterado) ----------
+  if (body.teste === true) {
+    const evTeste = headerEvent || 'task-updated'
     registrarLog({
-      tipo_evento: 'teste',
+      tipo_evento: evTeste,
       status: 'ok_teste',
-      acao: 'Recebimento simulado validado — nenhum dado alterado',
+      acao:
+        'Teste local processado com sucesso — formato Field Control reconhecido' +
+        (headerDelivery ? ' (delivery ' + headerDelivery.slice(0, 60) + ')' : ''),
       bruto,
     })
     encaminharExterna(
-      { tipo_evento: 'teste', id_externo: '', status: 'ok_teste', parsed: body },
+      { tipo_evento: evTeste, id_externo: String(body.id ?? ''), status: 'ok_teste', parsed: body },
       cfgWh,
     )
-    e.json(200, { ok: true, teste: true, motivo: 'recebimento_simulado' })
+    e.json(200, {
+      ok: true,
+      evento: evTeste,
+      status: 'ok_teste',
+      delivery: headerDelivery || null,
+    })
     return
   }
 
-  // Evento não reconhecido → pendente_mapeamento (sem falhar).
-  if (!item || (!item.id && !item.taskId && !item.osId)) {
-    registrarLog({
+  // ---------- Evento e ID no formato real do Field Control ----------
+  // O evento vem SEMPRE no header X-FieldControl-Event; body.event só como
+  // fallback em testes manuais. body.test também chegava em teste manual.
+  const manualFallback =
+    typeof body.event === 'string' && body.event
+      ? body.event
+      : typeof body.test === 'string' && body.test
+        ? body.test
+        : ''
+  const tipoEvento = headerEvent || manualFallback || 'desconhecido'
+
+  // ID do registro: body.id, body.identifier ou aninhado order.id/task.id.
+  let idDoRegistro = ''
+  for (const candidato of [body.id, body.identifier, body.order?.id, body.task?.id]) {
+    if (candidato !== undefined && candidato !== null && String(candidato) !== '') {
+      idDoRegistro = String(candidato)
+      break
+    }
+  }
+  const recurso = body.task && typeof body.task === 'object' ? body.task : body
+
+  const eventoMapeado = /^(order|task|employee|ticket)-/.test(tipoEvento)
+
+  // Idempotência por delivery oficial: já registrado em webhook_logs → não
+  // reprocessa (responde 200 imediatamente). Sem delivery, segue o fluxo.
+  if (headerDelivery) {
+    let duplicado = false
+    try {
+      const logs = APP.findRecordsByFilter(
+        'webhook_logs',
+        'id_externo ~ "dlv:" && payload_bruto ~ "' + limpar(headerDelivery).slice(0, 60) + '"',
+        '-created',
+        1,
+        0,
+      )
+      duplicado = logs.length > 0
+    } catch (_) {
+      duplicado = false
+    }
+    if (duplicado) {
+      e.json(200, { ok: true, status: 'duplicado', delivery: headerDelivery })
+      return
+    }
+  }
+
+  const registrarComDelivery = (dados) => {
+    const r = registrarLog(dados)
+    if (r && headerDelivery) {
+      try {
+        r.set(
+          'id_externo',
+          ('dlv:' + headerDelivery + ' ' + (dados.id_externo || '')).slice(0, 120),
+        )
+        APP.save(r)
+      } catch (_) {}
+    }
+    return r
+  }
+
+  // Evento fora do mapeamento (ex.: quotation-*, vehicle-*, comment-*).
+  if (!eventoMapeado) {
+    registrarComDelivery({
       tipo_evento: tipoEvento,
       status: 'pendente_mapeamento',
-      acao: 'Formato/ID não reconhecido — reconciliação incremental agendada pela API',
+      acao:
+        'Evento fora do mapeamento — reconciliação pela API REST recupera o dado' +
+        (headerAccount ? ' (conta ' + headerAccount.slice(0, 60) + ')' : ''),
+      id_externo: idDoRegistro,
       bruto,
     })
     encaminharExterna(
-      { tipo_evento: tipoEvento, id_externo: '', status: 'pendente_mapeamento', parsed: body },
+      {
+        tipo_evento: tipoEvento,
+        id_externo: idDoRegistro,
+        status: 'pendente_mapeamento',
+        parsed: body,
+      },
       cfgWh,
     )
     e.json(200, { ok: true, status: 'pendente_mapeamento' })
     return
   }
 
-  const idExterno = String(item.id ?? item.taskId ?? item.osId)
-
   // Debounce/agrupamento: evento do mesmo id em até 10s não reprocessa agora
-  // (a reconciliação periódica cobre qualquer diferença restante).
-  const chaveDebounce = 'wh_debounce_' + limpar(idExterno)
-  const agoraMs = Date.now()
-  let ultimoMs = 0
-  try {
-    const anterior = $cache.getString(chaveDebounce) || ''
-    ultimoMs = Number(anterior) || 0
-  } catch (_) {}
-  if (ultimoMs && agoraMs - ultimoMs < 10000) {
-    registrarLog({
-      tipo_evento: tipoEvento,
-      status: 'agrupado',
-      acao: 'Evento agrupado (debounce 10s) — processado via reconciliação',
-      id_externo: idExterno,
-      bruto,
-    })
-    e.json(200, { ok: true, status: 'agrupado' })
-    return
-  }
-  try {
-    $cache.setString(chaveDebounce, String(agoraMs), 30)
-  } catch (_) {}
-
-  // Payload parcial → enriquece via API REST antes de salvar.
-  let itemFinal = item
-  let enriquecido = false
-  if (!payloadCompleto(item)) {
-    const detalhe = enriquecerViaApi(idExterno)
-    if (detalhe) {
-      itemFinal = detalhe
-      enriquecido = true
+  // (a reconciliação periódica cobre qualquer diferença restante). Delivery
+  // oficial NÃO passa pelo debounce (a idempotência já o protege).
+  const idExterno = idDoRegistro || (recurso.id ? String(recurso.id) : '')
+  if (!headerDelivery) {
+    const chaveDebounce = 'wh_debounce_' + limpar(idExterno)
+    const agoraMs = Date.now()
+    let ultimoMs = 0
+    try {
+      const anterior = $cache.getString(chaveDebounce) || ''
+      ultimoMs = Number(anterior) || 0
+    } catch (_) {}
+    if (ultimoMs && agoraMs - ultimoMs < 10000) {
+      registrarLog({
+        tipo_evento: tipoEvento,
+        status: 'agrupado',
+        acao: 'Evento agrupado (debounce 10s) — processado via reconciliação',
+        id_externo: idExterno,
+        bruto,
+      })
+      e.json(200, { ok: true, status: 'agrupado' })
+      return
     }
+    try {
+      $cache.setString(chaveDebounce, String(agoraMs), 30)
+    } catch (_) {}
   }
 
-  let resultado = { acao: 'ignorado', motivo: 'sem dados utilizáveis' }
-  try {
-    resultado = upsertOrdem(itemFinal, enriquecido ? 'webhook_api' : 'webhook')
-  } catch (err) {
-    registrarLog({
-      tipo_evento: tipoEvento,
-      status: 'erro',
-      acao: 'Falha ao salvar: ' + String(err && err.message ? err.message : err),
-      id_externo: idExterno,
-      bruto,
-    })
-    e.json(200, { ok: false, status: 'erro' })
-    return
+  // ---------- roteamento pelo evento ----------
+  let statusFinal = 'processado'
+  let resultado = { acao: 'ignorado', motivo: 'nenhum dado utilizável' }
+
+  if (tipoEvento.startsWith('task-')) {
+    // task-*: o corpo é a própria atividade (formato GET /tasks).
+    // Enriquecimento: payload sem technician/coords → busca na API REST.
+    let itemFinal = recurso
+    let enriquecido = false
+    const chave = lerChaveApi()
+    const precisaEnriquecer =
+      !recurso.employee || !recurso.coords || !recurso.scheduling || !recurso.description
+    if (chave && precisaEnriquecer && idExterno) {
+      try {
+        const resposta = $http.send({
+          url:
+            BASE +
+            '/tasks/' +
+            encodeURIComponent(String(idExterno)) +
+            '?include=order,employee,customer,service',
+          method: 'GET',
+          headers: {
+            'X-Api-Key': chave,
+            'User-Agent': USER_AGENT_PADRAO,
+            Accept: 'application/json',
+          },
+          timeout: 20,
+        })
+        if (resposta.statusCode < 400) {
+          const corpo = JSON.parse(resposta.raw)
+          const detalhe =
+            corpo && typeof corpo === 'object' && corpo.data && typeof corpo.data === 'object'
+              ? corpo.data
+              : corpo
+          if (detalhe && typeof detalhe === 'object' && !Array.isArray(detalhe)) {
+            itemFinal = detalhe
+            enriquecido = true
+          }
+        }
+      } catch (_) {}
+    }
+
+    // task-* atualiza a ordem vinculada (order.id do corpo da atividade).
+    const idOrdem = String(
+      (recurso.order && recurso.order.id) || (itemFinal.order && itemFinal.order.id) || '',
+    )
+    let ordem = null
+    try {
+      ordem = APP.findFirstRecordByFilter(
+        'ordens_servico',
+        'id_externo = "' + limpar(idOrdem) + '"',
+      )
+    } catch (_) {
+      ordem = null
+    }
+    if (ordem) {
+      const statusAtividade = String(recurso.status ?? itemFinal.status ?? '')
+      if (statusAtividade) ordem.set('status', statusAtividade)
+      const sched =
+        itemFinal.scheduling && typeof itemFinal.scheduling === 'object'
+          ? itemFinal.scheduling
+          : null
+      if (sched && sched.date) {
+        ordem.set('data', String(sched.date).slice(0, 10))
+        ordem.set('hora_inicio', String(sched.time ?? '').slice(0, 5) || '08:00')
+      }
+      ordem.set('origem_ultima_atualizacao', enriquecido ? 'webhook_api' : 'webhook')
+      ordem.set('atualizado_em_local', new Date().toISOString())
+      APP.save(ordem)
+      resultado = { acao: 'atualizado', motivo: 'atividade aplicada à ordem ' + idOrdem }
+    } else {
+      // Sem a ordem em cache: registra e a reconciliação busca depois.
+      resultado = { acao: 'ignorado', motivo: 'ordem não encontrada localmente (reconciliação)' }
+      statusFinal = 'aguardando_reconciliacao'
+    }
+    if (enriquecido) statusFinal = 'enriquecido_api'
+  } else if (tipoEvento.startsWith('employee-')) {
+    // employee-created: atualiza o cadastro de técnicos.
+    const emp = recurso
+    const regTec = upsertTecnico(
+      String(emp.id ?? ''),
+      String(emp.name ?? ''),
+      emp.isActive === undefined ? null : emp.isActive,
+    )
+    if (regTec) {
+      resultado = { acao: 'criado', motivo: 'colaborador sincronizado' }
+    } else {
+      resultado = { acao: 'ignorado', motivo: 'colaborador sem id' }
+      statusFinal = 'pendente_mapeamento'
+    }
+  } else {
+    // order-*: o corpo é a própria ordem de serviço (formato GET /orders).
+    const itemOrdem =
+      recurso && typeof recurso === 'object' && (recurso.id || recurso.identifier) ? recurso : body
+    resultado = upsertOrdem(itemOrdem, 'webhook')
+    if (resultado.acao === 'ignorado') statusFinal = 'pendente_mapeamento'
   }
 
-  const statusFinal =
-    resultado.acao === 'ignorado'
-      ? 'pendente_mapeamento'
-      : enriquecido
-        ? 'enriquecido_api'
-        : 'processado'
+  const statusFim = statusFinal
 
-  const acaoTexto =
-    resultado.acao === 'criado'
-      ? 'OS criada por id_externo'
-      : resultado.acao === 'atualizado'
-        ? 'OS atualizada por id_externo'
-        : resultado.motivo || 'ignorado'
-
-  registrarLog({
+  registrarComDelivery({
     tipo_evento: tipoEvento,
-    status: statusFinal,
-    acao: acaoTexto + (enriquecido ? ' (enriquecido pela API REST)' : ''),
+    status: statusFim,
+    acao:
+      resultado.motivo ||
+      (resultado.acao === 'criado'
+        ? 'OS criada por id_externo'
+        : resultado.acao === 'atualizado'
+          ? 'OS atualizada por id_externo'
+          : 'ignorado'),
     id_externo: idExterno,
     bruto,
   })
 
   encaminharExterna(
-    { tipo_evento: tipoEvento, id_externo: idExterno, status: statusFinal, parsed: body },
+    { tipo_evento: tipoEvento, id_externo: idExterno, status: statusFim, parsed: body },
     cfgWh,
   )
 
@@ -430,5 +569,5 @@ routerAdd('POST', '/backend/v1/webhook/fieldcontrol', (e) => {
     APP.save(reg)
   } catch (_) {}
 
-  e.json(200, { ok: true, status: statusFinal, acao: resultado.acao })
+  e.json(200, { ok: true, status: statusFim, acao: resultado.acao })
 })
