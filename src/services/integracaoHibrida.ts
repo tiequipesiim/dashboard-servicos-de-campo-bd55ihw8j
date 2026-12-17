@@ -168,7 +168,13 @@ export async function testarWebhookLocal(entrada?: TesteWebhookEntrada): Promise
     try {
       headers.Authorization = `Basic ${btoa(`${usuario}:${senha}`)}`
     } catch {
-      headers.Authorization = `Basic ${btoa(`${usuario}:${senha}`.replace(/[^\x00-\x7F]/g, '?'))}`
+      // Substitui todo caractere fora do ASCII imprimível (código > 127 ou < 32)
+      // por '?', equivalente ao antigo regex /[^\x00-\x7F]/ — sem usar regex.
+      const ascii = `${usuario}:${senha}`
+        .split('')
+        .map((c) => (c.charCodeAt(0) >= 32 && c.charCodeAt(0) <= 126 ? c : '?'))
+        .join('')
+      headers.Authorization = `Basic ${btoa(ascii)}`
     }
   }
   const res = await fetch(WEBHOOK_BASE, {
