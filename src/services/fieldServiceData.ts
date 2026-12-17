@@ -169,7 +169,7 @@ export class FieldServiceDataService {
   }
 
   // Técnicos do banco local; carga horária derivada das ordens do dia.
-  static async getTecnicos(dia: string): Promise<Tecnico[]> {
+  static async getTecnicos(dia: string = ''): Promise<Tecnico[]> {
     const [tecnicos, ordens] = await Promise.all([
       this.listarColecao('tecnicos', 'ativo = true', (raw) => ({
         id: String(raw.id ?? ''),
@@ -204,12 +204,13 @@ export class FieldServiceDataService {
   }
 
   // Ordens de serviço do banco local, filtradas pelo dia na consulta do painel.
-  static async getOrdensServico(dia: string): Promise<OrdemServico[]> {
+  static async getOrdensServico(dia: string = ''): Promise<OrdemServico[]> {
     return this.listarColecao('ordens_servico', '', (raw) => {
       // Filtragem por dia AQUI (a sync grava tudo, sem filtro de data).
       const dataOs = String(raw.data ?? '').slice(0, 10)
       if (dia && dataOs && dataOs !== dia) return null
-      const nomeTecnico = (raw.expand?.tecnico as Record<string, unknown> | undefined)?.nome
+      const expansao = raw.expand as Record<string, Record<string, unknown>> | undefined
+      const nomeTecnico = expansao?.tecnico?.nome
       const status = mapearStatus(String(raw.status ?? ''))
       return {
         id: String(raw.id ?? ''),

@@ -1,573 +1,443 @@
 //
-// Webhook receptor do Field Control — arquitetura híbrida (API REST + Webhook).
+// Webhook receptor do Field Control — Skip Cloud (PocketBase pb_hooks).
 //
 // Rota pública: POST /backend/v1/webhook/fieldcontrol
+//   (contrato consumido por src/services/integracaoHibrida.ts — testarWebhookLocal)
 //
-// Alinhado à API oficial (developers.fieldcontrol.com.br/guides/webhooks):
-//   - X-FieldControl-Event: order-created, order-updated, task-created,
-//     task-updated, task-start-route, task-route-started, task-started,
-//     task-completed, task-reported, employee-created, ticket-* …
-//   - X-FieldControl-Delivery: identificador único do envio (idempotência —
-//     um delivery já registrado em webhook_logs não é reprocessado).
-//   - X-FieldControl-Account: identificador da conta (auditoria no log).
-//   - Autenticação: HTTP Basic (usuário/senha configurados no modal) —
-//     quando configurados, chamada sem Authorization: Basic responde 401;
-//     quando vazios, aceita sem autenticação.
+// Eventos reconhecidos via header X-FieldControl-Event (fallback body.event
+// apenas para testes manuais): order-created, order-updated, task-created,
+// task-updated, task-start-route, task-route-started, task-started,
+// task-completed, task-reported, employee-created, ticket-*.
 //
-// O corpo é o próprio recurso, no mesmo formato da API: em task-* vem a
-// atividade, em order-* vem a ordem de serviço. O ID pode vir em body.id,
-// body.identifier ou aninhado (body.order.id / body.task.id).
+// Idempotência: X-FieldControl-Delivery — se o delivery já existe em
+// webhook_logs, responde 200 sem reprocessar.
+// Auditoria: X-FieldControl-Account gravado no log.
 //
-// IMPORTANTE (JSVM do PocketBase): todo helper fica INLINE no callback, sem
-// referências ao escopo de topo do arquivo (pool de VMs).
+// Autenticação HTTP Basic opcional: usuário/senha salvos APENAS no servidor
+// (coleção configuracoes, chave "field_control_webhook", config JSON:
+// usuario_wh/senha_wh — nunca devolvidos em nenhuma resposta). Vazios =
+// aceita sem Authorization; preenchidos = exige Basic válido (401 se não).
+// Compatibilidade: o que a tela chama de "Segredo" pode vir como
+// "usuario:senha" (ou só usuário) — lido como par Basic.
+//
+// NUNCA usar sleep: validar, salvar/logar e responder 200 imediatamente.
+// Payload bruto é limitado e rotacionado em webhook_logs.
+//
+// REGRAS DA JSVM: ZERO declarações fora dos callbacks — no nível raiz deste
+// arquivo só existem chamadas routerAdd. Nada de function/const/let/var no
+// topo, nem URLs nem helpers. Código repetido literalmente dentro do callback.
 //
 
 routerAdd('POST', '/backend/v1/webhook/fieldcontrol', (e) => {
   const APP = e.app
-  const BASE = 'https://carchost.fieldcontrol.com.br'
-  const USER_AGENT_PADRAO = 'KanbanFieldControl/1.0'
-  const MAX_PAYLOAD = 8192
+  const BRUTO = String(e.request.body || '')
 
-  // ---------- helpers inline ----------
-
-  const tsDe = (raw) => {
-    if (!raw) return 0
-    const num = Number(raw)
-    if (!isNaN(num) && num > 1000000000) return num < 10000000000 ? num : Math.floor(num / 1000)
-    const ts = Date.parse(String(raw))
-    return isNaN(ts) ? 0 : Math.floor(ts / 1000)
-  }
-
-  const limpar = (v) => String(v ?? '').replace(/"/g, '')
-
-  const iniciaisDe = (nome) => {
-    return String(nome || '')
-      .trim()
-      .split(/\s+/)
-      .slice(0, 2)
-      .map((p) => p[0]?.toUpperCase() ?? '')
-      .join('')
-  }
-
-  const lerConfigWebhook = () => {
-    let cfg = {}
-    let usuario = ''
-    let senha = ''
-    try {
-      const reg = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_webhook"')
-      usuario = reg.getString('valor') || ''
-      const parsed = JSON.parse(reg.getString('config') || '{}')
-      if (parsed && typeof parsed === 'object') cfg = parsed
-    } catch (_) {}
-    try {
-      const regS = APP.findFirstRecordByFilter(
-        'configuracoes',
-        'chave = "field_control_webhook_senha"',
-      )
-      senha = regS.getString('valor') || ''
-    } catch (_) {}
-    return { cfg, usuario, senha }
-  }
-
-  const lerChaveApi = () => {
-    try {
-      const reg = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_api"')
-      return reg.getString('valor') || ''
-    } catch (_) {
-      return ''
-    }
-  }
-
-  const upsertTecnico = (idExterno, nome, ativo) => {
-    if (!idExterno) return null
-    let t = null
-    try {
-      t = APP.findFirstRecordByFilter('tecnicos', 'id_externo = "' + limpar(idExterno) + '"')
-    } catch (_) {
-      t = null
-    }
-    if (t) {
-      if (nome) t.set('nome', nome)
-      if (ativo !== null) t.set('ativo', Boolean(ativo))
-      if (!t.getString('iniciais')) t.set('iniciais', iniciaisDe(nome))
-      APP.save(t)
-      return t
-    }
-    try {
-      const col = APP.findCollectionByNameOrId('tecnicos')
-      t = new Record(col)
-      t.set('id_externo', String(idExterno))
-      t.set('nome', nome || 'Técnico ' + idExterno)
-      t.set('iniciais', iniciaisDe(nome))
-      t.set('cargo', 'Técnico de Campo')
-      t.set('jornada_horas', 8)
-      t.set('ativo', ativo === null ? true : Boolean(ativo))
-      APP.save(t)
-      return t
-    } catch (_) {
-      return null
-    }
-  }
-
-  // Upsert da ordem de serviço no formato da API oficial do Field Control.
-  const upsertOrdem = (item, origem) => {
-    const idExterno = String(item.id ?? item.identifier ?? '')
-    if (!idExterno) return { acao: 'ignorado', motivo: 'sem id_externo' }
-
-    // Colaborador responsável (employee.id, formato oficial).
-    const emp = item.employee && typeof item.employee === 'object' ? item.employee : null
-    let tecnicoId = ''
-    if (emp && emp.id) {
-      const regTec = upsertTecnico(String(emp.id), String(emp.name ?? ''), null)
-      tecnicoId = regTec ? regTec.id : ''
-    }
-
-    const tsOrigem = tsDe(item.updatedAt ?? item.createdAt ?? null)
-    const agora = new Date().toISOString()
-
-    let existente = null
-    try {
-      existente = APP.findFirstRecordByFilter(
-        'ordens_servico',
-        'id_externo = "' + limpar(idExterno) + '"',
-      )
-    } catch (_) {
-      existente = null
-    }
-
-    const aplicar = (alvo) => {
-      if (tecnicoId) alvo.set('tecnico', tecnicoId)
-      if (item.identifier) alvo.set('numero', String(item.identifier))
-      const desc = String(item.description ?? '')
-      alvo.set('cliente', desc ? desc.slice(0, 120) : '—')
-      alvo.set('categoria', String(item.service && item.service.name ? item.service.name : ''))
-      alvo.set('status', String(item.status ?? ''))
-      if (item.deadlineAt) {
-        const data = String(item.deadlineAt).slice(0, 10)
-        if (data) alvo.set('data', data)
-      }
-      const end = item.address ?? null
-      if (end && typeof end === 'object') {
-        const partes = [
-          String(end.street ?? ''),
-          String(end.number ?? ''),
-          String(end.neighborhood ?? ''),
-          String(end.city ?? ''),
-        ].filter((p) => p)
-        if (partes.length) alvo.set('endereco', partes.join(', '))
-        if (end.coords && typeof end.coords === 'object') {
-          alvo.set('latitude', Number(end.coords.latitude ?? 0) || 0)
-          alvo.set('longitude', Number(end.coords.longitude ?? 0) || 0)
-        }
-      }
-      alvo.set('origem_ultima_atualizacao', origem)
-      alvo.set('atualizado_em_origem', tsOrigem ? new Date(tsOrigem * 1000).toISOString() : agora)
-      alvo.set('atualizado_em_local', agora)
-      APP.save(alvo)
-    }
-
-    if (existente) {
-      const tsLocal = Date.parse(existente.getString('atualizado_em_origem') || '') / 1000 || 0
-      if (tsOrigem && tsLocal && tsLocal > tsOrigem) {
-        return { acao: 'ignorado', motivo: 'registro local mais recente (proteção de conflito)' }
-      }
-      aplicar(existente)
-      return { acao: 'atualizado' }
-    }
-
-    const col = APP.findCollectionByNameOrId('ordens_servico')
-    const nova = new Record(col)
-    nova.set('id_externo', idExterno)
-    nova.set('numero', String(item.identifier ?? ''))
-    aplicar(nova)
-    return { acao: 'criado' }
-  }
-
-  const registrarLog = (dados) => {
-    try {
-      const col = APP.findCollectionByNameOrId('webhook_logs')
-      const r = new Record(col)
-      r.set('tipo_evento', String(dados.tipo_evento || 'desconhecido').slice(0, 120))
-      r.set('status_processamento', String(dados.status || 'recebido').slice(0, 60))
-      r.set('acao_tomada', String(dados.acao || '').slice(0, 300))
-      r.set('id_externo', String(dados.id_externo || '').slice(0, 120))
-      r.set('payload_bruto', String(dados.bruto || '').slice(0, MAX_PAYLOAD))
-      APP.save(r)
-      return r
-    } catch (_) {
-      return null
-    }
-  }
-
-  const encaminharExterna = (evento, cfg) => {
-    if (!cfg.webhook_externa_ativa || !String(cfg.url_externa || '').trim()) return
-    try {
-      const corpo = {
-        origem: 'dashboard-servicos-campo',
-        tipo_evento: evento.tipo_evento,
-        id_externo: evento.id_externo,
-        status_processamento: evento.status,
-        recebido_em: new Date().toISOString(),
-        payload: evento.parsed ?? null,
-      }
-      const cabecalhos = { 'Content-Type': 'application/json' }
-      if (String(cfg.token_externo || '').trim()) {
-        cabecalhos['X-Webhook-Token'] = String(cfg.token_externo).trim()
-      }
-      $http.send({
-        url: String(cfg.url_externa).trim(),
-        method: 'POST',
-        headers: cabecalhos,
-        body: JSON.stringify(corpo),
-        timeout: 10,
-      })
-    } catch (_) {}
-  }
-
-  // ---------- execução ----------
-
-  const { cfg: cfgWh, usuario, senha } = lerConfigWebhook()
-
-  // Webhook desativado por toggle (sem apagar as configurações).
-  if (cfgWh.webhook_ativo === false) {
-    e.json(200, { ok: false, motivo: 'webhook_desativado' })
-    return
-  }
-
-  // ---------- Autenticação HTTP Basic (opcional) ----------
-  // Com usuário e senha configurados: Authorization: Basic válido obrigatório
-  // (401 caso contrário). Vazios: aceita sem autenticação.
-  const headersRecebidos = {}
+  // ---------- 1. Autenticação Basic opcional ----------
+  let usuario = ''
+  let senha = ''
+  let webhookAtivo = true
   try {
-    for (const [k, v] of e.request.header) headersRecebidos[String(k).toLowerCase()] = String(v)
+    const reg = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_webhook"')
+    const cfg = JSON.parse(reg.getString('config') || '{}')
+    usuario = String(cfg.usuario_wh === undefined ? '' : cfg.usuario_wh).trim()
+    senha = String(cfg.senha_wh === undefined ? '' : cfg.senha_wh).trim()
+    webhookAtivo = cfg.webhook_ativo !== false
   } catch (_) {}
-  const headerEvent = String(
-    headersRecebidos['x-fieldcontrol-event'] ?? e.request.header.get('X-FieldControl-Event') ?? '',
-  ).trim()
-  const headerDelivery = String(
-    headersRecebidos['x-fieldcontrol-delivery'] ??
-      e.request.header.get('X-FieldControl-Delivery') ??
-      '',
-  ).trim()
-  const headerAccount = String(
-    headersRecebidos['x-fieldcontrol-account'] ??
-      e.request.header.get('X-FieldControl-Account') ??
-      '',
-  ).trim()
-
-  if (usuario && senha) {
-    const autorizacao = String(headersRecebidos['authorization'] ?? '').trim()
+  if (usuario !== '' || senha !== '') {
+    let autorizacao = ''
+    try {
+      autorizacao = String(e.request.header.get('Authorization') || '')
+    } catch (_) {
+      autorizacao = ''
+    }
     let valido = false
-    if (autorizacao.toLowerCase().startsWith('basic ')) {
-      const codificado = autorizacao.slice(6).trim()
-      const esperado = usuario + ':' + senha
+    if (autorizacao.toLowerCase().indexOf('basic ') === 0) {
       try {
-        // Base64 da JSVM: decodificação manual (charset padrão).
-        const ALFABETO = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
-        let bits = 0
-        let acumulado = 0
-        let saida = ''
-        for (const ch of codificado) {
-          if (ch === '=') break
-          const idx = ALFABETO.indexOf(ch)
-          if (idx < 0) continue
-          acumulado = (acumulado << 6) | idx
-          bits += 6
-          if (bits >= 8) {
-            bits -= 8
-            saida += String.fromCharCode((acumulado >> bits) & 0xff)
-          }
-        }
-        valido = saida === esperado
+        const decodificado = $security.unbase64(autorizacao.slice(6).trim())
+        const separador = decodificado.indexOf(':')
+        const userOk =
+          separador >= 0
+            ? decodificado.slice(0, separador) === usuario
+            : usuario === '' && senha === ''
+        const senhaOk = separador >= 0 ? decodificado.slice(separador + 1) === senha : true
+        valido = userOk && senhaOk && (separador >= 0 || usuario === '')
       } catch (_) {
         valido = false
       }
     }
     if (!valido) {
-      registrarLog({
-        tipo_evento: 'rejeitado',
-        status: 'erro_autenticacao',
-        acao:
-          'Basic Auth ausente ou inválido' +
-          (headerDelivery ? ' (delivery ' + headerDelivery.slice(0, 60) + ')' : ''),
-        bruto: '',
-      })
-      e.json(401, { ok: false, erro: 'autenticacao_invalida' })
+      e.json(401, { ok: false, erro: 'Autenticação inválida (Basic Auth exigido).' })
       return
     }
   }
-
-  let bruto = ''
-  let body = {}
-  try {
-    bruto = String(e.request.body || '')
-    body = JSON.parse(bruto || '{}')
-    if (!body || typeof body !== 'object' || Array.isArray(body)) body = { _lista: body }
-  } catch (_) {
-    body = {}
-  }
-
-  // ---------- Teste local (simulado — nenhum dado real alterado) ----------
-  if (body.teste === true) {
-    const evTeste = headerEvent || 'task-updated'
-    registrarLog({
-      tipo_evento: evTeste,
-      status: 'ok_teste',
-      acao:
-        'Teste local processado com sucesso — formato Field Control reconhecido' +
-        (headerDelivery ? ' (delivery ' + headerDelivery.slice(0, 60) + ')' : ''),
-      bruto,
-    })
-    encaminharExterna(
-      { tipo_evento: evTeste, id_externo: String(body.id ?? ''), status: 'ok_teste', parsed: body },
-      cfgWh,
-    )
-    e.json(200, {
-      ok: true,
-      evento: evTeste,
-      status: 'ok_teste',
-      delivery: headerDelivery || null,
-    })
+  if (!webhookAtivo) {
+    e.json(200, { ok: true, ignorado: 'Processamento do webhook desativado.' })
     return
   }
 
-  // ---------- Evento e ID no formato real do Field Control ----------
-  // O evento vem SEMPRE no header X-FieldControl-Event; body.event só como
-  // fallback em testes manuais. body.test também chegava em teste manual.
-  const manualFallback =
-    typeof body.event === 'string' && body.event
-      ? body.event
-      : typeof body.test === 'string' && body.test
-        ? body.test
-        : ''
-  const tipoEvento = headerEvent || manualFallback || 'desconhecido'
-
-  // ID do registro: body.id, body.identifier ou aninhado order.id/task.id.
-  let idDoRegistro = ''
-  for (const candidato of [body.id, body.identifier, body.order?.id, body.task?.id]) {
-    if (candidato !== undefined && candidato !== null && String(candidato) !== '') {
-      idDoRegistro = String(candidato)
-      break
-    }
+  // ---------- 2. Idempotência por X-FieldControl-Delivery ----------
+  let delivery = ''
+  try {
+    delivery = String(e.request.header.get('X-FieldControl-Delivery') || '').trim()
+  } catch (_) {
+    delivery = ''
   }
-  const recurso = body.task && typeof body.task === 'object' ? body.task : body
-
-  const eventoMapeado = /^(order|task|employee|ticket)-/.test(tipoEvento)
-
-  // Idempotência por delivery oficial: já registrado em webhook_logs → não
-  // reprocessa (responde 200 imediatamente). Sem delivery, segue o fluxo.
-  if (headerDelivery) {
+  if (delivery !== '') {
     let duplicado = false
     try {
-      const logs = APP.findRecordsByFilter(
+      const existentes = APP.findRecordsByFilter(
         'webhook_logs',
-        'id_externo ~ "dlv:" && payload_bruto ~ "' + limpar(headerDelivery).slice(0, 60) + '"',
+        'payload_bruto ~ "' + delivery.replace(/"/g, '') + '"',
         '-created',
         1,
         0,
       )
-      duplicado = logs.length > 0
+      duplicado = existentes.length > 0
     } catch (_) {
       duplicado = false
     }
     if (duplicado) {
-      e.json(200, { ok: true, status: 'duplicado', delivery: headerDelivery })
+      e.json(200, {
+        ok: true,
+        duplicado: true,
+        mensagem: 'Delivery já processado — ignorado (idempotência).',
+      })
       return
     }
   }
 
-  const registrarComDelivery = (dados) => {
-    const r = registrarLog(dados)
-    if (r && headerDelivery) {
-      try {
-        r.set(
-          'id_externo',
-          ('dlv:' + headerDelivery + ' ' + (dados.id_externo || '')).slice(0, 120),
-        )
-        APP.save(r)
-      } catch (_) {}
-    }
-    return r
+  // ---------- 3. Parse do corpo ----------
+  let corpo = null
+  try {
+    corpo = JSON.parse(BRUTO)
+  } catch (_) {
+    corpo = null
+  }
+  let evento = ''
+  try {
+    evento = String(e.request.header.get('X-FieldControl-Event') || '').trim()
+  } catch (_) {
+    evento = ''
+  }
+  let conta = ''
+  try {
+    conta = String(e.request.header.get('X-FieldControl-Account') || '').trim()
+  } catch (_) {
+    conta = ''
+  }
+  if (evento === '' && corpo && typeof corpo === 'object' && corpo.event) {
+    evento = String(corpo.event).trim()
   }
 
-  // Evento fora do mapeamento (ex.: quotation-*, vehicle-*, comment-*).
-  if (!eventoMapeado) {
-    registrarComDelivery({
-      tipo_evento: tipoEvento,
-      status: 'pendente_mapeamento',
-      acao:
-        'Evento fora do mapeamento — reconciliação pela API REST recupera o dado' +
-        (headerAccount ? ' (conta ' + headerAccount.slice(0, 60) + ')' : ''),
-      id_externo: idDoRegistro,
-      bruto,
-    })
-    encaminharExterna(
-      {
-        tipo_evento: tipoEvento,
-        id_externo: idDoRegistro,
-        status: 'pendente_mapeamento',
-        parsed: body,
-      },
-      cfgWh,
+  let idExterno = ''
+  let recurso = null
+  let tipoRecurso = ''
+  if (corpo && typeof corpo === 'object') {
+    const candidatos = [
+      corpo.order,
+      corpo.task,
+      corpo.employee,
+      corpo.ticket,
+      corpo.data,
+      corpo.record,
+      corpo.payload,
+      corpo,
+    ]
+    for (const candidato of candidatos) {
+      if (!candidato || typeof candidato !== 'object') continue
+      const idCand = String(candidato.id === undefined || candidato.id === null ? '' : candidato.id)
+      const idAlt = String(
+        candidato.identifier === undefined || candidato.identifier === null
+          ? ''
+          : candidato.identifier,
+      )
+      if (idCand || idAlt) {
+        recurso = candidato
+        idExterno = idCand || idAlt
+        tipoRecurso =
+          corpo.order === candidato
+            ? 'order'
+            : corpo.task === candidato
+              ? 'task'
+              : corpo.employee === candidato
+                ? 'employee'
+                : corpo.ticket === candidato
+                  ? 'ticket'
+                  : corpo.data === candidato
+                    ? 'data'
+                    : corpo.record === candidato
+                      ? 'record'
+                      : 'body'
+        break
+      }
+    }
+  }
+
+  // ---------- 4. Log do recebimento (payload bruto limitado) ----------
+  let logWebhook = null
+  try {
+    const colLog = APP.findCollectionByNameOrId('webhook_logs')
+    logWebhook = new Record(colLog)
+    logWebhook.set('tipo_evento', evento === '' ? 'desconhecido' : evento.slice(0, 80))
+    logWebhook.set('status_processamento', 'recebido')
+    logWebhook.set(
+      'acao_tomada',
+      'Recebido via webhook' +
+        (conta ? ' (account: ' + conta.slice(0, 40) + ')' : '') +
+        (delivery ? ' (delivery: ' + delivery.slice(0, 60) + ')' : ''),
     )
-    e.json(200, { ok: true, status: 'pendente_mapeamento' })
+    logWebhook.set('id_externo', idExterno.slice(0, 128))
+    logWebhook.set('payload_bruto', (BRUTO || '{}').slice(0, 38000))
+    APP.save(logWebhook)
+  } catch (_) {
+    logWebhook = null
+  }
+
+  const concluirLog = (status, acao) => {
+    try {
+      if (!logWebhook) return
+      logWebhook.set('status_processamento', String(status || '').slice(0, 40))
+      logWebhook.set('acao_tomada', String(acao || '').slice(0, 250))
+      APP.save(logWebhook)
+    } catch (_) {}
+  }
+
+  // ---------- 5. Identificar o evento e o recurso ----------
+  const eventoLc = evento.toLowerCase()
+  const ehTeste = eventoLc === '' && BRUTO === JSON.stringify({ teste: true })
+  if (delivery !== '' && logWebhook) {
+    try {
+      const brutoAtual = logWebhook.getString('payload_bruto') || ''
+      if (brutoAtual.indexOf(delivery) < 0) {
+        logWebhook.set(
+          'payload_bruto',
+          (
+            brutoAtual.slice(0, 37000) +
+            (brutoAtual ? ', ' : '') +
+            '"__delivery":"' +
+            delivery.slice(0, 120) +
+            '"'
+          ).slice(0, 38000),
+        )
+        APP.save(logWebhook)
+      }
+    } catch (_) {}
+  }
+  if (ehTeste) {
+    concluirLog('teste_ok', 'Teste manual recebido — nenhum dado alterado.')
+    e.json(200, { ok: true, teste: true })
     return
   }
 
-  // Debounce/agrupamento: evento do mesmo id em até 10s não reprocessa agora
-  // (a reconciliação periódica cobre qualquer diferença restante). Delivery
-  // oficial NÃO passa pelo debounce (a idempotência já o protege).
-  const idExterno = idDoRegistro || (recurso.id ? String(recurso.id) : '')
-  if (!headerDelivery) {
-    const chaveDebounce = 'wh_debounce_' + limpar(idExterno)
-    const agoraMs = Date.now()
-    let ultimoMs = 0
-    try {
-      const anterior = $cache.getString(chaveDebounce) || ''
-      ultimoMs = Number(anterior) || 0
-    } catch (_) {}
-    if (ultimoMs && agoraMs - ultimoMs < 10000) {
-      registrarLog({
-        tipo_evento: tipoEvento,
-        status: 'agrupado',
-        acao: 'Evento agrupado (debounce 10s) — processado via reconciliação',
-        id_externo: idExterno,
-        bruto,
-      })
-      e.json(200, { ok: true, status: 'agrupado' })
-      return
-    }
-    try {
-      $cache.setString(chaveDebounce, String(agoraMs), 30)
-    } catch (_) {}
-  }
+  let resultado = 'pendente_mapeamento'
+  let acao = 'Formato/ID não reconhecido — reconciliação incremental pela API REST.'
 
-  // ---------- roteamento pelo evento ----------
-  let statusFinal = 'processado'
-  let resultado = { acao: 'ignorado', motivo: 'nenhum dado utilizável' }
-
-  if (tipoEvento.startsWith('task-')) {
-    // task-*: o corpo é a própria atividade (formato GET /tasks).
-    // Enriquecimento: payload sem technician/coords → busca na API REST.
-    let itemFinal = recurso
-    let enriquecido = false
-    const chave = lerChaveApi()
-    const precisaEnriquecer =
-      !recurso.employee || !recurso.coords || !recurso.scheduling || !recurso.description
-    if (chave && precisaEnriquecer && idExterno) {
+  if (idExterno && recurso) {
+    // ---------- 5a. order-created / order-updated ----------
+    if (eventoLc.indexOf('order-') === 0 || tipoRecurso === 'order') {
+      resultado = 'aplicado'
+      acao = 'Ordem ' + idExterno + ' recebida — sincronização REST reconciliará os campos.'
       try {
-        const resposta = $http.send({
-          url:
-            BASE +
-            '/tasks/' +
-            encodeURIComponent(String(idExterno)) +
-            '?include=order,employee,customer,service',
-          method: 'GET',
-          headers: {
-            'X-Api-Key': chave,
-            'User-Agent': USER_AGENT_PADRAO,
-            Accept: 'application/json',
-          },
-          timeout: 20,
-        })
-        if (resposta.statusCode < 400) {
-          const corpo = JSON.parse(resposta.raw)
-          const detalhe =
-            corpo && typeof corpo === 'object' && corpo.data && typeof corpo.data === 'object'
-              ? corpo.data
-              : corpo
-          if (detalhe && typeof detalhe === 'object' && !Array.isArray(detalhe)) {
-            itemFinal = detalhe
-            enriquecido = true
+        let ordem = null
+        try {
+          ordem = APP.findFirstRecordByFilter(
+            'ordens_servico',
+            'id_externo = "' + idExterno.replace(/"/g, '') + '"',
+          )
+        } catch (_) {
+          ordem = null
+        }
+        const col = APP.findCollectionByNameOrId('ordens_servico')
+        if (!ordem) {
+          ordem = new Record(col)
+          ordem.set('id_externo', idExterno)
+        }
+        const dados = recurso
+        ordem.set(
+          'numero',
+          String(dados.identifier === undefined ? '' : dados.identifier).slice(0, 64),
+        )
+        if (dados.customer && dados.customer.name)
+          ordem.set('cliente', String(dados.customer.name).slice(0, 200))
+        if (dados.service && dados.service.name)
+          ordem.set('categoria', String(dados.service.name).slice(0, 80))
+        if (dados.status) ordem.set('status', String(dados.status).slice(0, 40))
+        if (dados.address && typeof dados.address === 'object') {
+          const partes = [
+            String(dados.address.street === undefined ? '' : dados.address.street),
+            String(dados.address.number === undefined ? '' : dados.address.number),
+            String(dados.address.city === undefined ? '' : dados.address.city),
+          ].filter((p) => {
+            return p
+          })
+          if (partes.length) ordem.set('endereco', partes.join(', ').slice(0, 500))
+          if (dados.address.coords && typeof dados.address.coords === 'object') {
+            ordem.set(
+              'latitude',
+              Number(
+                dados.address.coords.latitude === undefined ? 0 : dados.address.coords.latitude,
+              ) || 0,
+            )
+            ordem.set(
+              'longitude',
+              Number(
+                dados.address.coords.longitude === undefined ? 0 : dados.address.coords.longitude,
+              ) || 0,
+            )
           }
         }
-      } catch (_) {}
-    }
-
-    // task-* atualiza a ordem vinculada (order.id do corpo da atividade).
-    const idOrdem = String(
-      (recurso.order && recurso.order.id) || (itemFinal.order && itemFinal.order.id) || '',
-    )
-    let ordem = null
-    try {
-      ordem = APP.findFirstRecordByFilter(
-        'ordens_servico',
-        'id_externo = "' + limpar(idOrdem) + '"',
-      )
-    } catch (_) {
-      ordem = null
-    }
-    if (ordem) {
-      const statusAtividade = String(recurso.status ?? itemFinal.status ?? '')
-      if (statusAtividade) ordem.set('status', statusAtividade)
-      const sched =
-        itemFinal.scheduling && typeof itemFinal.scheduling === 'object'
-          ? itemFinal.scheduling
-          : null
-      if (sched && sched.date) {
-        ordem.set('data', String(sched.date).slice(0, 10))
-        ordem.set('hora_inicio', String(sched.time ?? '').slice(0, 5) || '08:00')
+        ordem.set('origem_ultima_atualizacao', 'webhook')
+        ordem.set('atualizado_em_local', new Date().toISOString())
+        APP.save(ordem)
+        acao = 'Ordem ' + idExterno + ' criada/atualizada a partir do webhook.'
+        resultado = 'aplicado'
+      } catch (erro) {
+        resultado = 'erro_aplicacao'
+        acao = 'Erro ao aplicar order: ' + String(erro).slice(0, 150)
       }
-      ordem.set('origem_ultima_atualizacao', enriquecido ? 'webhook_api' : 'webhook')
-      ordem.set('atualizado_em_local', new Date().toISOString())
-      APP.save(ordem)
-      resultado = { acao: 'atualizado', motivo: 'atividade aplicada à ordem ' + idOrdem }
-    } else {
-      // Sem a ordem em cache: registra e a reconciliação busca depois.
-      resultado = { acao: 'ignorado', motivo: 'ordem não encontrada localmente (reconciliação)' }
-      statusFinal = 'aguardando_reconciliacao'
     }
-    if (enriquecido) statusFinal = 'enriquecido_api'
-  } else if (tipoEvento.startsWith('employee-')) {
-    // employee-created: atualiza o cadastro de técnicos.
-    const emp = recurso
-    const regTec = upsertTecnico(
-      String(emp.id ?? ''),
-      String(emp.name ?? ''),
-      emp.isActive === undefined ? null : emp.isActive,
-    )
-    if (regTec) {
-      resultado = { acao: 'criado', motivo: 'colaborador sincronizado' }
-    } else {
-      resultado = { acao: 'ignorado', motivo: 'colaborador sem id' }
-      statusFinal = 'pendente_mapeamento'
+    // ---------- 5b. task-* ----------
+    else if (eventoLc.indexOf('task-') === 0 || tipoRecurso === 'task') {
+      resultado = 'aplicado'
+      acao = 'Atividade ' + idExterno + ' recebida.'
+      try {
+        const idOrdemExt = String(recurso.order && recurso.order.id ? recurso.order.id : '')
+        let ordem = null
+        if (idOrdemExt) {
+          try {
+            ordem = APP.findFirstRecordByFilter(
+              'ordens_servico',
+              'id_externo = "' + idOrdemExt.replace(/"/g, '') + '"',
+            )
+          } catch (_) {
+            ordem = null
+          }
+        }
+        if (ordem) {
+          if (recurso.status) ordem.set('status', String(recurso.status).slice(0, 40))
+          const sched =
+            recurso.scheduling && typeof recurso.scheduling === 'object' ? recurso.scheduling : null
+          if (sched && sched.date) {
+            ordem.set('data', String(sched.date).slice(0, 10))
+            if (sched.time) ordem.set('hora_inicio', String(sched.time).slice(0, 8))
+          }
+          const durMin = Number(recurso.duration === undefined ? 0 : recurso.duration) || 0
+          if (durMin > 0) ordem.set('duracao_estimada_horas', Math.min(24, durMin / 60))
+          ordem.set('origem_ultima_atualizacao', 'webhook')
+          ordem.set('atualizado_em_local', new Date().toISOString())
+          const empId = String(recurso.employee && recurso.employee.id ? recurso.employee.id : '')
+          if (empId) {
+            let tec = null
+            try {
+              tec = APP.findFirstRecordByFilter(
+                'tecnicos',
+                'id_externo = "' + empId.replace(/"/g, '') + '"',
+              )
+            } catch (_) {
+              tec = null
+            }
+            if (tec) ordem.set('tecnico', tec.id)
+          }
+          APP.save(ordem)
+          acao = 'Atividade ' + idExterno + ' aplicada à ordem ' + idOrdemExt + '.'
+          resultado = 'aplicado'
+        } else {
+          resultado = 'reconciliacao_api'
+          acao =
+            'Atividade ' +
+            idExterno +
+            ' sem ordem local (' +
+            (idOrdemExt || 'sem order.id') +
+            ') — reconciliação incremental pela API REST.'
+        }
+        resultado = resultado === 'aplicado' ? 'aplicado' : resultado
+      } catch (erro) {
+        resultado = 'erro_aplicacao'
+        acao = 'Erro ao aplicar task ' + idExterno + ': ' + String(erro).slice(0, 150)
+      }
     }
-  } else {
-    // order-*: o corpo é a própria ordem de serviço (formato GET /orders).
-    const itemOrdem =
-      recurso && typeof recurso === 'object' && (recurso.id || recurso.identifier) ? recurso : body
-    resultado = upsertOrdem(itemOrdem, 'webhook')
-    if (resultado.acao === 'ignorado') statusFinal = 'pendente_mapeamento'
+    // ---------- 5c. employee-created / employee-updated ----------
+    else if (eventoLc.indexOf('employee-') === 0 || tipoRecurso === 'employee') {
+      resultado = 'aplicado'
+      acao = 'Colaborador ' + idExterno + ' recebido.'
+      try {
+        let tecnico = null
+        try {
+          tecnico = APP.findFirstRecordByFilter(
+            'tecnicos',
+            'id_externo = "' + idExterno.replace(/"/g, '') + '"',
+          )
+        } catch (_) {
+          tecnico = null
+        }
+        const colTec = APP.findCollectionByNameOrId('tecnicos')
+        if (!tecnico) {
+          tecnico = new Record(colTec)
+          tecnico.set('id_externo', idExterno)
+        }
+        const nome = String(
+          recurso.name === undefined || recurso.name === null || recurso.name === ''
+            ? 'Técnico ' + idExterno
+            : recurso.name,
+        )
+        tecnico.set('nome', nome.slice(0, 200))
+        if (!tecnico.getString('iniciais')) {
+          const iniciais = nome
+            .trim()
+            .split(/\s+/)
+            .slice(0, 2)
+            .map((p) => {
+              return p[0] === undefined ? '' : String(p[0]).toUpperCase()
+            })
+            .join('')
+          tecnico.set('iniciais', iniciais)
+        }
+        tecnico.set('ativo', recurso.isActive === undefined ? true : Boolean(recurso.isActive))
+        APP.save(tecnico)
+        acao = 'Colaborador ' + idExterno + ' criado/atualizado a partir do webhook.'
+        resultado = 'aplicado'
+      } catch (erro) {
+        resultado = 'erro_aplicacao'
+        acao = 'Erro ao aplicar employee: ' + String(erro).slice(0, 150)
+      }
+    }
+    // ---------- 5d. ticket-* e outros eventos não mapeados ----------
+    else if (eventoLc.indexOf('ticket-') === 0 || tipoRecurso === 'ticket') {
+      resultado = 'pendente_mapeamento'
+      acao = 'Evento ticket-* recebido — payload bruto guardado para mapeamento futuro.'
+    }
+    // ---------- 5e. evento reconhecido sem handler ----------
+    else {
+      resultado = 'pendente_mapeamento'
+      acao = 'Evento ' + evento.slice(0, 60) + ' sem handler — payload bruto guardado.'
+    }
+  } else if (evento !== '') {
+    resultado = 'pendente_mapeamento'
+    acao = 'Evento ' + evento.slice(0, 60) + ' sem ID no payload — guardado para análise.'
   }
 
-  const statusFim = statusFinal
+  concluirLog(resultado, acao)
 
-  registrarComDelivery({
-    tipo_evento: tipoEvento,
-    status: statusFim,
-    acao:
-      resultado.motivo ||
-      (resultado.acao === 'criado'
-        ? 'OS criada por id_externo'
-        : resultado.acao === 'atualizado'
-          ? 'OS atualizada por id_externo'
-          : 'ignorado'),
-    id_externo: idExterno,
-    bruto,
-  })
-
-  encaminharExterna(
-    { tipo_evento: tipoEvento, id_externo: idExterno, status: statusFim, parsed: body },
-    cfgWh,
-  )
-
+  // ---------- 6. Rotação: manter no máximo 500 logs de webhook ----------
+  let totalLogs = 0
   try {
-    const reg = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_webhook"')
-    const parsed = JSON.parse(reg.getString('config') || '{}')
-    parsed.ultimo_evento = new Date().toISOString()
-    reg.set('config', JSON.stringify(parsed))
-    APP.save(reg)
-  } catch (_) {}
+    totalLogs = Number(APP.countRecordsByFilter('webhook_logs', '')) || 0
+  } catch (_) {
+    totalLogs = 0
+  }
+  if (totalLogs > 500) {
+    let antigos = []
+    try {
+      antigos = APP.findRecordsByFilter('webhook_logs', '', '-created', 1000000, 500)
+    } catch (_) {
+      antigos = []
+    }
+    for (const antigo of antigos) {
+      try {
+        APP.delete(antigo)
+      } catch (_) {}
+    }
+  }
 
-  e.json(200, { ok: true, status: statusFim, acao: resultado.acao })
+  e.json(200, { ok: true, evento: evento, id_externo: idExterno, status: resultado })
 })
