@@ -116,6 +116,18 @@ export interface LogSincronizacao {
   registros: number
   sucesso: boolean
   ultimo_erro: string | null
+  // JSON detalhe gravado pela v0.0.9: endpoint, status_http, recebidos,
+  // gravados, amostra (pode vir como objeto ou string crua).
+  detalhe?: unknown
+}
+
+// Campos relevantes do detalhe de sync_logs (fallback tolerante).
+export interface DetalheSync {
+  endpoint?: string
+  status_http?: number
+  recebidos?: number
+  gravados?: number
+  amostra?: string
 }
 
 export interface LogWebhook {
@@ -126,4 +138,12 @@ export interface LogWebhook {
   acao_tomada: string
   id_externo: string
   payload_bruto: unknown
+}
+
+// Headers relevantes derivados do payload (delivery/account gravados nele
+// pela v0.0.9) — nunca expõem chaves/senhas.
+export interface CabecalhosWebhook {
+  evento: string
+  delivery: string
+  account: string
 }

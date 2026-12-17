@@ -1,7 +1,8 @@
-// Aba 2 do ApiConfigModal: Webhook — URL do receptor (copiar), segredo mascarado,
-// webhook externo opcional, toggle de processamento e teste de recebimento local.
+// Aba 2 do ApiConfigModal: Webhook — URL do receptor (copiar), credenciais
+// Basic opcionais (usuário/senha, mascaradas), webhook externo opcional,
+// toggle de processamento e teste de recebimento local com headers reais.
 import React, { useEffect, useState } from 'react'
-import { Copy, Loader2, Save } from 'lucide-react'
+import { Copy, KeyRound, Loader2, Save } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -20,7 +21,8 @@ export const AbaWebhook: React.FC<{
   status: StatusIntegracao | null
   onMudanca: () => void
 }> = ({ status, onMudanca }) => {
-  const [segredo, setSegredo] = useState('')
+  const [usuario, setUsuario] = useState('')
+  const [senha, setSenha] = useState('')
   const [urlExterna, setUrlExterna] = useState('')
   const [externaAtiva, setExternaAtiva] = useState(false)
   const [processAtivo, setProcessAtivo] = useState(true)
@@ -30,11 +32,18 @@ export const AbaWebhook: React.FC<{
   const [ok, setOk] = useState('')
 
   const wh = status?.webhook
+  // O servidor nunca devolve os valores: só o sinal de que existem.
+  const credenciaisSalvas = Boolean(wh?.tem_segredo)
 
   useEffect(() => {
     setExternaAtiva(Boolean(wh?.webhook_externa_ativa))
     setProcessAtivo(wh?.ativo !== false)
   }, [wh?.webhook_externa_ativa, wh?.ativo])
+
+  const limparCampos = () => {
+    setUsuario('')
+    setSenha('')
+  }
 
   const salvar = async () => {
     setSalvando(true)
@@ -45,9 +54,12 @@ export const AbaWebhook: React.FC<{
         webhook_ativo: processAtivo,
         url_externa: urlExterna.trim(),
         webhook_externa_ativa: externaAtiva,
-        ...(segredo.trim() ? { segredo: segredo.trim() } : {}),
+        // Envia sempre os dois campos: ambos vazios = limpar credenciais
+        // no servidor (webhook sem autenticação Basic).
+        usuario_wh: usuario.trim(),
+        senha_wh: senha,
       })
-      setSegredo('')
+      limparCampos()
       setOk('Configuração do webhook salva.')
       onMudanca()
     } catch (err) {
@@ -62,7 +74,10 @@ export const AbaWebhook: React.FC<{
     setErro('')
     setOk('')
     try {
-      await testarWebhookLocal()
+      // Envia o payload simulado no formato real do Field Control, com os
+      // headers X-FieldControl-* e Basic quando o usuário digitou credenciais
+      // aqui (o servidor nunca as devolve, então usamos as digitadas agora).
+      await testarWebhookLocal({ usuario: usuario.trim(), senha })
       setOk('Recebimento de teste validado (nenhum dado alterado). Veja em Logs.')
       onMudanca()
     } catch (err) {
@@ -104,27 +119,50 @@ export const AbaWebhook: React.FC<{
         </div>
       </div>
 
-      {/* Segredo mascarado — salvo só no servidor */}
+      {/* Credenciais Basic opcionais — mascaradas, só no servidor */}
       <div className="space-y-1.5">
-        <Label htmlFor="whSegredo" className="text-xs font-semibold text-slate-200">
-          Segredo do webhook
-        </Label>
-        <Input
-          id="whSegredo"
-          type="password"
-          autoComplete="off"
-          value={segredo}
-          onChange={(e) => setSegredo(e.target.value)}
-          placeholder={
-            wh?.tem_segredo
-              ? 'Configurado •••• — digite para substituir'
-              : 'Defina um segredo (header X-Webhook-Token)'
-          }
-          className="bg-[#081120] border-[#1E3A5F] text-white placeholder:text-slate-500 text-sm h-10"
-        />
+        <div className="flex items-center gap-1.5">
+          <KeyRound className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+          <p className="text-xs font-semibold text-slate-200">Autenticação Basic (opcional)</p>
+          {credenciaisSalvas && (
+            <span className="text-[10px] font-semibold text-emerald-400 uppercase tracking-wide">
+              configurado
+            </span>
+          )}
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <div className="space-y-1.5">
+            <Label htmlFor="whUsuario" className="text-xs text-slate-300">
+              Usuário do Webhook
+            </Label>
+            <Input
+              id="whUsuario"
+              type="text"
+              autoComplete="off"
+              value={usuario}
+              onChange={(e) => setUsuario(e.target.value)}
+              placeholder={credenciaisSalvas ? 'Salvo •••• — digite para substituir' : 'Ex.: campo'}
+              className="bg-[#081120] border-[#1E3A5F] text-white placeholder:text-slate-500 text-sm h-10"
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="whSenha" className="text-xs text-slate-300">
+              Senha do Webhook
+            </Label>
+            <Input
+              id="whSenha"
+              type="password"
+              autoComplete="new-password"
+              value={senha}
+              onChange={(e) => setSenha(e.target.value)}
+              placeholder={credenciaisSalvas ? 'Salva •••• — digite para substituir' : 'Opcional'}
+              className="bg-[#081120] border-[#1E3A5F] text-white placeholder:text-slate-500 text-sm h-10"
+            />
+          </div>
+        </div>
         <p className="text-[11px] text-slate-400">
-          Guardado apenas no servidor. Com segredo configurado, chamada sem o header responde
-          401/403.
+          Guardados apenas no servidor (nunca devolvidos). Com credenciais salvas, chamada sem
+          Authorization responde 401. Deixe ambos vazios e salve para remover a autenticação.
         </p>
       </div>
 

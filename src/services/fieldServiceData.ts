@@ -224,7 +224,8 @@ export class FieldServiceDataService {
         status,
         horaInicio: String(raw.hora_inicio ?? '08:00').slice(0, 5) || '08:00',
         horaFim: horaFimDe(raw),
-        duracaoHoras: Number(raw.duracao_minutos ?? 0) / 60 || 0.5,
+        // A v0.0.9 grava a duração em HORAS (duracao_estimada_horas).
+        duracaoHoras: Number(raw.duracao_estimada_horas ?? 0) || 0.5,
         categoria: mapearCategoria(String(raw.categoria ?? '')),
         tecnicoId: String(raw.tecnico ?? 'sem-tecnico'),
         tecnicoNome: String(nomeTecnico ?? 'Sem técnico'),
@@ -349,7 +350,8 @@ function iniciaisDe(nome: string): string {
 
 function horaFimDe(raw: Record<string, unknown>): string {
   const ini = String(raw.hora_inicio ?? '08:00').slice(0, 5) || '08:00'
-  const durMin = Number(raw.duracao_minutos ?? 0)
+  // Duração em horas no banco (duracao_estimada_horas) → minutos.
+  const durMin = Number(raw.duracao_estimada_horas ?? 0) * 60
   if (!durMin) return ini
   const [h, m] = ini.split(':').map(Number)
   const total = h * 60 + m + durMin

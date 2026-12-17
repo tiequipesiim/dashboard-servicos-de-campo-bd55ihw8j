@@ -62,19 +62,25 @@ const ApiConfigModal: React.FC = () => {
           </div>
         ) : (
           <Tabs defaultValue="api-rest" className="w-full">
-            <TabsList className="grid w-full grid-cols-4 bg-[#0E1F38] border border-[#1E3A5F]">
-              <TabsTrigger value="api-rest" className="text-xs data-[state=active]:text-white">
-                API REST
-              </TabsTrigger>
-              <TabsTrigger value="webhook" className="text-xs data-[state=active]:text-white">
-                Webhook
-              </TabsTrigger>
-              <TabsTrigger value="metas" className="text-xs data-[state=active]:text-white">
-                Metas
-              </TabsTrigger>
-              <TabsTrigger value="logs" className="text-xs data-[state=active]:text-white">
-                Logs
-              </TabsTrigger>
+            {/* Aba ativa azul sólida com texto branco e sem o gradiente claro
+                do tema default (que tornava o texto invisível no dark). */}
+            <TabsList className="grid w-full grid-cols-4 bg-[#0E1F38] border border-[#1E3A5F] p-1 h-auto rounded-lg text-slate-300 text-xs data-[state=active]:text-white">
+              {(
+                [
+                  ['api-rest', 'API REST'],
+                  ['webhook', 'Webhook'],
+                  ['metas', 'Metas'],
+                  ['logs', 'Logs'],
+                ] as const
+              ).map(([valor, rotulo]) => (
+                <TabsTrigger
+                  key={valor}
+                  value={valor}
+                  className="rounded-md text-xs text-slate-300 data-[state=active]:bg-blue-600 data-[state=active]:text-white data-[state=active]:font-semibold data-[state=active]:shadow-none"
+                >
+                  {rotulo}
+                </TabsTrigger>
+              ))}
             </TabsList>
 
             <TabsContent value="api-rest" className="mt-4">

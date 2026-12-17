@@ -96,27 +96,85 @@ export const METAS_PADRAO: MetaCategoria[] = [
 // ---------- Webhook ----------
 
 export interface WebhookConfigEntrada {
-  segredo?: string
+  usuario_wh?: string
+  senha_wh?: string
   webhook_ativo?: boolean
   url_externa?: string
   webhook_externa_ativa?: boolean
 }
 
+// A rota publicada na v0.0.9 recebe as credenciais Basic pelo campo
+// "segredo", no formato "usuario:senha" (ou só o usuário). Vazio = limpa.
+function segredoDe(entrada: WebhookConfigEntrada): string | undefined {
+  if (entrada.usuario_wh === undefined && entrada.senha_wh === undefined) return undefined
+  const usuario = (entrada.usuario_wh ?? '').trim()
+  const senha = entrada.senha_wh ?? ''
+  if (usuario === '' && senha === '') return ''
+  return senha ? `${usuario}:${senha}` : usuario
+}
+
 export async function salvarWebhookConfig(entrada: WebhookConfigEntrada): Promise<void> {
+  const body: Record<string, unknown> = { ...entrada }
+  const segredo = segredoDe(entrada)
+  delete body.usuario_wh
+  delete body.senha_wh
+  if (segredo !== undefined) body.segredo = segredo
   const res = await fetch(`${PROXY_BASE}/webhook-config`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(entrada),
+    body: JSON.stringify(body),
   })
   const dados = await lerJson<{ erro?: string }>(res)
   if (!res.ok) throw erroDe(res, dados)
 }
 
-export async function testarWebhookLocal(): Promise<void> {
+// Payload simulado no formato real do Field Control (task dentro de order),
+// consumido pelo webhook receptor da v0.0.9 (X-FieldControl-Event: task-updated).
+export function payloadTesteWebhook(): Record<string, unknown> {
+  const agora = new Date().toISOString()
+  return {
+    event: 'task-updated',
+    order: {
+      id: 900001,
+      identifier: `OS-TESTE-${agora.slice(0, 10).replace(/-/g, '')}`,
+      status: 'pending',
+    },
+    task: {
+      id: Math.floor(Date.now() / 1000) % 100000000,
+      order: { id: 900001 },
+      status: 'pending',
+      duration: 60,
+      scheduling: { date: agora.slice(0, 10), time: '09:00' },
+      employee: { id: 900002, name: 'Teste Local Webhook' },
+    },
+  }
+}
+
+export interface TesteWebhookEntrada {
+  usuario?: string
+  senha?: string
+}
+
+export async function testarWebhookLocal(entrada?: TesteWebhookEntrada): Promise<void> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-FieldControl-Event': 'task-updated',
+    'X-FieldControl-Delivery': `teste-local-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+    'X-FieldControl-Account': 'teste-local',
+  }
+  const usuario = (entrada?.usuario ?? '').trim()
+  const senha = entrada?.senha ?? ''
+  if (usuario !== '' || senha !== '') {
+    try {
+      headers.Authorization = `Basic ${btoa(`${usuario}:${senha}`)}`
+    } catch {
+      headers.Authorization = `Basic ${btoa(`${usuario}:${senha}`.replace(/[^\x00-\x7F]/g, '?'))}`
+    }
+  }
   const res = await fetch(WEBHOOK_BASE, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ teste: true }),
+    headers,
+    body: JSON.stringify(payloadTesteWebhook()),
   })
   const dados = await lerJson<{ erro?: string }>(res)
   if (!res.ok) throw erroDe(res, dados)

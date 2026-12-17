@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useState } from 'react'
 import { FieldServiceDataService } from '@/services/fieldServiceData'
 import { Tecnico, OrdemServico, CategoriaCapacidade, ChamadoAberto } from '@/types/fieldService'
 import { QuadroDespacho } from '@/components/dashboard/QuadroDespacho'
 import { MapaTempoReal } from '@/components/dashboard/MapaTempoReal'
 import { CapacidadeEquipe, CapacidadeDonut } from '@/components/dashboard/CapacidadeEquipe'
 import { useConfig } from '@/context/ConfigContext'
+import { useRealtime } from '@/hooks/use-realtime'
 import { Loader2 } from 'lucide-react'
 
 const Index: React.FC = () => {
@@ -36,6 +37,14 @@ const Index: React.FC = () => {
     const timer = setInterval(carregarDados, intervaloMs)
     return () => clearInterval(timer)
   }, [dataSelecionada, config.intervaloSegundos])
+
+  // Exibe os registros reais assim que o sync/webhook grava no banco:
+  // qualquer mudança em ordens_servico/tecnicos recarrega o painel na hora.
+  const aoMudarBanco = useCallback(() => {
+    carregarDados()
+  }, [dataSelecionada])
+  useRealtime('ordens_servico', aoMudarBanco)
+  useRealtime('tecnicos', aoMudarBanco)
 
   if (carregando) {
     return (

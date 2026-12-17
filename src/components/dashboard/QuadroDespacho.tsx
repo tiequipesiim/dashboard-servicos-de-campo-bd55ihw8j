@@ -20,6 +20,22 @@ const parseHoraParaMinutos = (horaStr: string): number => {
   return h * 60 + (m || 0)
 }
 
+// Primeiro intervalo livre (>= 1h) na linha do técnico, dentro do eixo
+// 08:00–18:00 — usado para posicionar o bloco "Tempo ocioso" sem que ele
+// fique embaixo dos cards de OS.
+const calcularIntervaloLivre = (
+  blocos: Array<{ inicio: number; fim: number }>,
+): { inicio: number; fim: number } | null => {
+  const ordenados = [...blocos].sort((a, b) => a.inicio - b.inicio)
+  let cursor = HORA_INICIO_MINUTOS
+  for (const b of ordenados) {
+    if (b.inicio - cursor >= 60) return { inicio: cursor, fim: b.inicio }
+    if (b.fim > cursor) cursor = b.fim
+  }
+  if (HORA_FIM_MINUTOS - cursor >= 60) return { inicio: cursor, fim: HORA_FIM_MINUTOS }
+  return null
+}
+
 export const QuadroDespacho: React.FC<QuadroDespachoProps> = ({ tecnicos, ordensServico }) => {
   const { dataSelecionada, avancarDia, voltarDia, irParaHoje } = useConfig()
 
@@ -86,11 +102,11 @@ export const QuadroDespacho: React.FC<QuadroDespachoProps> = ({ tecnicos, ordens
           <div className="w-36 xl:w-44 shrink-0 px-2.5 py-2 border-r border-[#1E3A5F] font-semibold text-slate-300 text-[11px]">
             Técnico | Total hoje
           </div>
-          <div className="flex-1 min-w-0 grid grid-cols-5 relative px-1 py-2 text-center">
+          <div className="flex-1 min-w-0 grid grid-cols-5 relative py-2 text-center">
             {marcadoresHoras.map((hora, idx) => (
               <span
                 key={hora}
-                className={`text-[11px] whitespace-nowrap ${
+                className={`text-[11px] whitespace-nowrap tabular-nums ${
                   idx === 0
                     ? 'text-left'
                     : idx === marcadoresHoras.length - 1
@@ -108,6 +124,22 @@ export const QuadroDespacho: React.FC<QuadroDespachoProps> = ({ tecnicos, ordens
         <div className="divide-y divide-[#1E3A5F] flex-1">
           {tecnicos.map((tecnico) => {
             const ordensDoTecnico = ordensServico.filter((os) => os.tecnicoId === tecnico.id)
+            // Ordena por hora de início e calcula os blocos em minutos do eixo.
+            const blocos = ordensDoTecnico
+              .map((os) => ({
+                os,
+                inicio: parseHoraParaMinutos(os.horaInicio),
+                fim: parseHoraParaMinutos(os.horaFim),
+              }))
+              .sort((a, b) => a.inicio - b.inicio)
+            const livre = calcularIntervaloLivre(
+              blocos
+                .filter((b) => b.fim > b.inicio)
+                .map((b) => ({
+                  inicio: Math.min(Math.max(b.inicio, HORA_INICIO_MINUTOS), HORA_FIM_MINUTOS),
+                  fim: Math.min(Math.max(b.fim, HORA_INICIO_MINUTOS), HORA_FIM_MINUTOS),
+                })),
+            )
 
             return (
               <div
@@ -146,19 +178,21 @@ export const QuadroDespacho: React.FC<QuadroDespachoProps> = ({ tecnicos, ordens
                   </div>
 
                   {/* Blocos de OS Absolutos */}
-                  {ordensDoTecnico.map((os) => {
-                    const inicioMin = parseHoraParaMinutos(os.horaInicio)
-                    const fimMin = parseHoraParaMinutos(os.horaFim)
-
+                  {blocos.map(({ os, inicio: inicioMin, fim: fimMin }) => {
                     const leftPercent = Math.max(
                       0,
                       ((inicioMin - HORA_INICIO_MINUTOS) / TOTAL_MINUTOS) * 100,
                     )
                     const widthPercent = Math.min(
                       100 - leftPercent,
-                      ((fimMin - inicioMin) / TOTAL_MINUTOS) * 100,
+                      Math.max(
+                        1.5,
+                        ((Math.min(fimMin, HORA_FIM_MINUTOS) -
+                          Math.max(inicioMin, HORA_INICIO_MINUTOS)) /
+                          TOTAL_MINUTOS) *
+                          100,
+                      ),
                     )
-
                     // Estilo conforme o status
                     let statusBg = 'bg-emerald-500/80 border-emerald-400 text-white'
                     if (os.status === 'em_andamento') {
@@ -207,14 +241,14 @@ export const QuadroDespacho: React.FC<QuadroDespachoProps> = ({ tecnicos, ordens
                     )
                   })}
 
-                  {/* Exemplo de bloco ocioso se sobrar mais de 1h */}
-                  {tecnico.horasAlocadas < tecnico.horasTotais && (
+                  {/* Bloco "Tempo ocioso" no primeiro intervalo livre real */}
+                  {livre && (
                     <div
                       style={{
-                        left: '82%',
-                        width: '16%',
+                        left: `${((livre.inicio - HORA_INICIO_MINUTOS) / TOTAL_MINUTOS) * 100}%`,
+                        width: `${((livre.fim - livre.inicio) / TOTAL_MINUTOS) * 100}%`,
                       }}
-                      className="absolute top-2.5 bottom-2.5 rounded-md border border-dashed border-slate-600/80 bg-slate-900/40 px-1.5 flex items-center justify-center text-[9px] text-slate-400 font-medium select-none pointer-events-none"
+                      className="absolute top-2.5 bottom-2.5 rounded-md border border-dashed border-slate-600/80 bg-slate-900/40 px-1.5 flex items-center justify-center text-[9px] text-slate-400 font-medium select-none pointer-events-none overflow-hidden"
                     >
                       Tempo ocioso
                     </div>
