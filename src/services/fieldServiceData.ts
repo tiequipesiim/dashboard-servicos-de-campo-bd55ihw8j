@@ -12,6 +12,7 @@ import {
   MOCK_CATEGORIAS_CAPACIDADE,
   MOCK_CHAMADOS_ABERTOS,
 } from './mockData'
+import { obterMetas } from './integracaoHibrida'
 
 // Rota base do proxy server-side (pb_hooks no backend Skip Cloud).
 // A chave X-Api-Key NUNCA passa pelo frontend: fica só no servidor.
@@ -91,6 +92,7 @@ export class FieldServiceDataService {
   // Dados operacionais para a data selecionada — REAL via proxy, com fallback mock.
   static async getDadosPainel(data: Date = new Date()) {
     const config = await this.obterStatusConexao()
+    const metasMap = await this.metasPorCategoria()
 
     if (config.conectado) {
       try {
@@ -103,7 +105,10 @@ export class FieldServiceDataService {
           isMock: false,
           tecnicos,
           ordensServico,
-          capacidades: this.calcularCapacidade(tecnicos, ordensServico),
+          capacidades: this.aplicarMetas(
+            this.calcularCapacidade(tecnicos, ordensServico),
+            metasMap,
+          ),
           chamadosAbertos,
           estatisticas: {
             tecnicosAtivos: tecnicos.filter((t) => t.status === 'em_campo').length,
@@ -122,7 +127,7 @@ export class FieldServiceDataService {
       isMock: true,
       tecnicos: [...MOCK_TECNICOS],
       ordensServico: [...MOCK_ORDENS_SERVICO],
-      capacidades: [...MOCK_CATEGORIAS_CAPACIDADE],
+      capacidades: this.aplicarMetas([...MOCK_CATEGORIAS_CAPACIDADE], metasMap),
       chamadosAbertos: [...MOCK_CHAMADOS_ABERTOS],
       estatisticas: {
         tecnicosAtivos: MOCK_TECNICOS.filter((t) => t.status === 'em_campo').length,
@@ -182,6 +187,36 @@ export class FieldServiceDataService {
   }
 
   // ---------- Internos ----------
+
+  // Metas diárias salvas no modal (fallback: vazio → usa o valor calculado/mock).
+  private static async metasPorCategoria(): Promise<Record<string, number>> {
+    try {
+      const lista = await obterMetas()
+      const mapa: Record<string, number> = {}
+      for (const m of lista) mapa[m.categoria] = m.meta_horas_dia
+      return mapa
+    } catch {
+      return {}
+    }
+  }
+
+  // Substitui a "Meta" (horasDisponiveis) de cada categoria pela meta salva
+  // e recalcula o percentual do dia.
+  private static aplicarMetas(
+    capacidades: CategoriaCapacidade[],
+    metasMap: Record<string, number>,
+  ): CategoriaCapacidade[] {
+    return capacidades.map((c) => {
+      const meta = metasMap[c.nome]
+      if (meta == null || meta <= 0) return c
+      return {
+        ...c,
+        horasDisponiveis: Math.round(meta * 10) / 10,
+        percentual:
+          meta > 0 ? Math.min(999, Math.round((c.horasDemandadas / meta) * 100)) : c.percentual,
+      }
+    })
+  }
 
   private static async estaConectado(): Promise<boolean> {
     try {

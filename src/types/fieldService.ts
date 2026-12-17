@@ -69,3 +69,61 @@ export interface ConfiguracaoApi {
   conectado: boolean
   ultimaAtualizacao?: string
 }
+
+// ---------- Integração híbrida (API REST + Webhook) ----------
+
+export interface UltimoSync {
+  data_hora: string | null
+  status_http: number
+  registros: number
+  sucesso: boolean
+  ultimo_erro: string | null
+}
+
+export interface WebhookStatus {
+  url: string | null
+  tem_segredo: boolean
+  ativo: boolean
+  webhook_externa_ativa: boolean
+  tem_url_externa: boolean
+  ultimo_evento: string | null
+}
+
+export interface ProxyStatus {
+  conectado: boolean
+  user_agent: string
+  intervalo_segundos: number
+}
+
+export interface StatusIntegracao extends ProxyStatus {
+  sync_ativo: boolean
+  intervalo_minutos: number
+  ultimo_sync: UltimoSync | null
+  webhook: WebhookStatus
+}
+
+export interface MetaCategoria {
+  categoria: string
+  meta_horas_dia: number
+  padrao: boolean
+}
+
+export interface LogSincronizacao {
+  id: string
+  data_hora: string
+  tipo: string
+  status_http: number
+  registros: number
+  sucesso: boolean
+  ultimo_erro: string | null
+}
+
+export interface LogWebhook {
+  id: string
+  data_hora: string
+  tipo_evento: string
+  status_processamento: string
+  acao_tomada: string
+  id_externo: string
+  payload_bruto: unknown
+}

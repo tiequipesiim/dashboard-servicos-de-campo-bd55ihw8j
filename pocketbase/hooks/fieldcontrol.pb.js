@@ -13,7 +13,7 @@
 //   Accept: application/json
 //
 // IMPORTANTE (JSVM do PocketBase): callbacks rodam em um pool de VMs separado —
-// todo helper está INLINE dentro de cada callback, sem referências ao escopo
+// todo helper fica INLINE dentro de cada callback, sem referências ao escopo
 // de topo do arquivo.
 //
 // Rotas:
@@ -97,14 +97,139 @@ routerAdd('GET', '/backend/v1/fieldcontrol/status', (e) => {
   })
 })
 
-// ---------- Sincronização real (motor compartilhado com o webhook) ----------
+// ---------- Salvar a chave + validação real na API ----------
+// POST /backend/v1/fieldcontrol/config
+// Body: { api_key?, user_agent?, intervalo_segundos? }
+// Chave nova → validada de verdade com GET /employees?limit=1 antes de salvar
+// (inválida → 400, nada é persistido). A chave NUNCA volta em nenhuma resposta.
+routerAdd('POST', '/backend/v1/fieldcontrol/config', (e) => {
+  const APP = e.app
+  const FIELD_CONTROL_BASE = 'https://carchost.fieldcontrol.com.br'
+  const USER_AGENT_PADRAO = 'KanbanFieldControl/1.0'
+  const dados = e.requestInfo().body
+
+  let registro = null
+  let cfg = {}
+  try {
+    registro = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_api"')
+    const parsed = JSON.parse(registro.getString('config') || '{}')
+    if (parsed && typeof parsed === 'object') cfg = parsed
+  } catch (_) {
+    registro = null
+  }
+
+  // Só grava a config base quando o registro ainda não existe (idempotente).
+  if (registro === null) {
+    const col = APP.findCollectionByNameOrId('configuracoes')
+    registro = new Record(col)
+    registro.set('chave', 'field_control_api')
+  }
+
+  if (dados.user_agent !== undefined) cfg.user_agent = String(dados.user_agent || '').trim()
+  if (dados.intervalo_segundos !== undefined)
+    cfg.intervalo_segundos = Number(dados.intervalo_segundos) || 30
+
+  // Nova chave informada → valida de verdade contra a API antes de salvar.
+  const novaChave = String(dados.api_key ?? '').trim()
+  if (novaChave) {
+    let httpStatus = 0
+    let falhou = ''
+    try {
+      const resposta = $http.send({
+        url: FIELD_CONTROL_BASE + '/employees?limit=1',
+        method: 'GET',
+        headers: {
+          'X-Api-Key': novaChave,
+          'User-Agent': cfg.user_agent || USER_AGENT_PADRAO,
+          Accept: 'application/json',
+        },
+        timeout: 20,
+      })
+      httpStatus = resposta.statusCode
+      if (resposta.statusCode >= 400) {
+        falhou = 'A API do Field Control rejeitou a chave (HTTP ' + resposta.statusCode + ').'
+      }
+    } catch (err) {
+      falhou = 'Não foi possível validar a chave na API do Field Control: ' + String(err)
+    }
+    if (falhou) {
+      throw new BadRequestError(
+        falhou + (httpStatus ? ' (HTTP ' + httpStatus + ')' : '') + ' Nada foi salvo.',
+      )
+    }
+    registro.set('valor', novaChave)
+  }
+
+  registro.set('config', JSON.stringify(cfg))
+  APP.save(registro)
+
+  const conectado = Boolean(registro.getString('valor') || '')
+  e.json(200, {
+    conectado,
+    user_agent: cfg.user_agent || USER_AGENT_PADRAO,
+    intervalo_segundos: Number(cfg.intervalo_segundos) || 30,
+  })
+})
+
+// ---------- Preferências sem tocar na chave ----------
+// PATCH /backend/v1/fieldcontrol/config
+routerAdd('PATCH', '/backend/v1/fieldcontrol/config', (e) => {
+  const APP = e.app
+  const USER_AGENT_PADRAO = 'KanbanFieldControl/1.0'
+  const dados = e.requestInfo().body
+
+  let registro = null
+  try {
+    registro = APP.findFirstRecordByFilter('configuracoes', 'chave = "field_control_api"')
+  } catch (_) {
+    registro = null
+  }
+
+  let cfg = {}
+  if (registro) {
+    try {
+      const parsed = JSON.parse(registro.getString('config') || '{}')
+      if (parsed && typeof parsed === 'object') cfg = parsed
+    } catch (_) {}
+  } else {
+    const col = APP.findCollectionByNameOrId('configuracoes')
+    registro = new Record(col)
+    registro.set('chave', 'field_control_api')
+  }
+
+  if (dados.user_agent !== undefined) cfg.user_agent = String(dados.user_agent || '').trim()
+  if (dados.intervalo_segundos !== undefined)
+    cfg.intervalo_segundos = Number(dados.intervalo_segundos) || 30
+  if (dados.sync_ativo !== undefined) cfg.sync_ativo = Boolean(dados.sync_ativo)
+  if (dados.intervalo_minutos !== undefined)
+    cfg.intervalo_minutos = Number(dados.intervalo_minutos) || 0
+
+  registro.set('config', JSON.stringify(cfg))
+  APP.save(registro)
+
+  const conectado = Boolean(registro.getString('valor') || '')
+  e.json(200, {
+    conectado,
+    user_agent: cfg.user_agent || USER_AGENT_PADRAO,
+    intervalo_segundos: Number(cfg.intervalo_segundos) || 30,
+    sync_ativo: cfg.sync_ativo !== false,
+    intervalo_minutos: Number(cfg.intervalo_minutos) || 0,
+  })
+})
+
+// ---------- Sincronização real ----------
+// POST /backend/v1/fieldcontrol/sync
 // GET /tasks do dia na API do Field Control e UPSERT por id_externo nas
 // coleções normalizadas, com proteção de timestamps. Registra sync_logs.
-const executarSincronizacaoFieldControl = (APP) => {
+// TODO o motor (helpers incluídos) fica INLINE no callback: na JSVM do
+// PocketBase, declarações de topo de arquivo não são visíveis nos callbacks.
+routerAdd('POST', '/backend/v1/fieldcontrol/sync', (e) => {
+  const APP = e.app
   const BASE = 'https://carchost.fieldcontrol.com.br'
   const USER_AGENT_PADRAO = 'KanbanFieldControl/1.0'
   const AGORA = new Date().toISOString()
 
+  // ---------- helpers inline ----------
   const tsDe = (raw) => {
     if (!raw) return 0
     const num = Number(raw)
@@ -225,7 +350,8 @@ const executarSincronizacaoFieldControl = (APP) => {
   } catch (_) {}
 
   if (!chave) {
-    return { ok: false, erro: 'Nenhuma chave de API configurada.', status_http: 0, registros: 0 }
+    e.json(400, { ok: false, erro: 'Nenhuma chave de API configurada.' })
+    return
   }
 
   let statusHttp = 0
@@ -292,13 +418,13 @@ const executarSincronizacaoFieldControl = (APP) => {
     } catch (_) {}
   }
 
-  return { ok: !erro, registros, status_http: statusHttp, erro, sincronizado_em: AGORA }
-}
-
-// "Sincronizar agora" (e a reconciliação periódica, que chama esta rota).
-routerAdd('POST', '/backend/v1/fieldcontrol/sync', (e) => {
-  const resultado = executarSincronizacaoFieldControl(e.app)
-  e.json(resultado.ok ? 200 : 502, resultado)
+  e.json(erro ? 502 : 200, {
+    ok: !erro,
+    registros,
+    status_http: statusHttp,
+    erro,
+    sincronizado_em: AGORA,
+  })
 })
 
 // ---------- Configuração do Webhook (segredo + toggles) ----------

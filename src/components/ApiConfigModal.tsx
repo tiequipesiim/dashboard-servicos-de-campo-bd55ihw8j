@@ -1,199 +1,99 @@
-import React, { useState, useEffect } from 'react'
+// Modal de configuração da integração Field Control, em 4 abas:
+// API REST, Webhook, Metas da Equipe e Logs de Integração.
+import React, { useCallback, useEffect, useState } from 'react'
+import { Loader2 } from 'lucide-react'
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
-  DialogDescription,
-  DialogFooter,
 } from '@/components/ui/dialog'
-import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useConfig } from '@/context/ConfigContext'
-import { FieldServiceDataService, USER_AGENT_PADRAO } from '@/services/fieldServiceData'
-import { KeyRound, ShieldAlert, RefreshCw, Server, CheckCircle2, Loader2 } from 'lucide-react'
+import { obterStatusIntegracao } from '@/services/integracaoHibrida'
+import type { StatusIntegracao } from '@/types/fieldService'
+import { AbaApiRest } from './config/AbaApiRest'
+import { AbaWebhook } from './config/AbaWebhook'
+import { AbaMetas } from './config/AbaMetas'
+import { AbaLogs } from './config/AbaLogs'
 
-export const ApiConfigModal: React.FC = () => {
-  const { config, isModalOpen, closeModal, saveConfig, atualizarStatus } = useConfig()
-  const [apiKey, setApiKey] = useState('')
-  const [userAgent, setUserAgent] = useState(USER_AGENT_PADRAO)
-  const [intervaloSegundos, setIntervaloSegundos] = useState(30)
-  const [salvando, setSalvando] = useState(false)
-  const [erro, setErro] = useState('')
+const ApiConfigModal: React.FC = () => {
+  const { isModalOpen, closeModal, atualizarStatus, config } = useConfig()
+  const [status, setStatus] = useState<StatusIntegracao | null>(null)
+  const [carregando, setCarregando] = useState(false)
 
-  // Sincroniza o status de conexão automaticamente ao abrir o modal.
-  useEffect(() => {
-    if (isModalOpen) {
-      setErro('')
-      setApiKey('') // nunca pré-preenche a chave: ela não vai ao frontend
-      FieldServiceDataService.obterStatusConexao().then((cfg) => {
-        setUserAgent(cfg.userAgent || USER_AGENT_PADRAO)
-        setIntervaloSegundos(cfg.intervaloSegundos || 30)
-      })
-    }
-  }, [isModalOpen])
-
-  const handleSalvar = async (e: React.FormEvent) => {
-    e.preventDefault()
-    setSalvando(true)
-    setErro('')
+  const carregarStatus = useCallback(async () => {
+    setCarregando(true)
     try {
-      await saveConfig({
-        apiKey: apiKey.trim() || undefined, // vazio = só preferências, mantém a chave salva
-        userAgent,
-        intervaloSegundos: Number(intervaloSegundos) || 30,
-      })
-      await atualizarStatus()
-    } catch (err) {
-      setErro(err instanceof Error ? err.message : 'Erro ao salvar a configuração.')
+      setStatus(await obterStatusIntegracao())
+    } catch {
+      setStatus(null)
     } finally {
-      setSalvando(false)
+      setCarregando(false)
     }
-  }
+  }, [])
+
+  useEffect(() => {
+    if (isModalOpen) carregarStatus()
+  }, [isModalOpen, carregarStatus])
+
+  // Qualquer mudança (chave, preferências, webhook, metas) atualiza o painel.
+  const aoMudar = useCallback(() => {
+    carregarStatus()
+    atualizarStatus()
+  }, [carregarStatus, atualizarStatus])
 
   return (
-    <Dialog open={isModalOpen} onOpenChange={(open) => !open && closeModal()}>
-      <DialogContent className="bg-[#0E1F38] border-[#1E3A5F] text-white sm:max-w-[520px] shadow-2xl">
+    <Dialog open={isModalOpen} onOpenChange={(open) => (open ? null : closeModal())}>
+      <DialogContent className="max-w-2xl max-h-[85dvh] overflow-y-auto bg-[#0B1B33] border-[#1E3A5F] text-slate-100">
         <DialogHeader>
-          <div className="flex items-center gap-3 mb-1">
-            <div className="p-2 bg-blue-600/20 rounded-lg text-blue-400 border border-blue-500/30">
-              <Server className="w-5 h-5" />
-            </div>
-            <div>
-              <DialogTitle className="text-xl font-bold text-white tracking-tight">
-                Configurações de API & Integração
-              </DialogTitle>
-              <DialogDescription className="text-slate-400 text-xs mt-0.5">
-                Conecte ao Field Control para sincronização ao vivo ou utilize dados de simulação
-              </DialogDescription>
-            </div>
-          </div>
+          <DialogTitle className="text-white">Integração Field Control</DialogTitle>
+          <DialogDescription className="text-slate-400">
+            {config.conectado
+              ? 'Conectado à API do Field Control via proxy server-side.'
+              : 'Configure a conexão com a API do Field Control via proxy server-side.'}
+          </DialogDescription>
         </DialogHeader>
 
-        <form onSubmit={handleSalvar} className="space-y-4 pt-2">
-          {/* Status Atual — apenas booleano, nunca a chave */}
-          <div className="p-3 rounded-lg border bg-[#0A1628]/80 border-[#1E3A5F] flex items-center justify-between text-xs">
-            <div className="flex items-center gap-2">
-              <span className="text-slate-400">Modo operacional:</span>
-              {config.conectado ? (
-                <span className="flex items-center gap-1.5 text-emerald-400 font-semibold bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">
-                  <CheckCircle2 className="w-3.5 h-3.5" /> Conectado
-                </span>
-              ) : (
-                <span className="flex items-center gap-1.5 text-amber-400 font-semibold bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/20">
-                  <ShieldAlert className="w-3.5 h-3.5" /> Não conectado (mock)
-                </span>
-              )}
-            </div>
-            <span className="text-slate-500 text-[11px]">Proxy server-side</span>
+        {carregando && !status ? (
+          <div className="flex items-center justify-center py-10 text-slate-400 gap-2">
+            <Loader2 className="w-5 h-5 animate-spin" /> Carregando configuração...
           </div>
+        ) : (
+          <Tabs defaultValue="api-rest" className="w-full">
+            <TabsList className="grid w-full grid-cols-4 bg-[#0E1F38] border border-[#1E3A5F]">
+              <TabsTrigger value="api-rest" className="text-xs data-[state=active]:text-white">
+                API REST
+              </TabsTrigger>
+              <TabsTrigger value="webhook" className="text-xs data-[state=active]:text-white">
+                Webhook
+              </TabsTrigger>
+              <TabsTrigger value="metas" className="text-xs data-[state=active]:text-white">
+                Metas
+              </TabsTrigger>
+              <TabsTrigger value="logs" className="text-xs data-[state=active]:text-white">
+                Logs
+              </TabsTrigger>
+            </TabsList>
 
-          {/* Campo Chave de API — vai ao backend, nunca volta */}
-          <div className="space-y-1.5">
-            <Label
-              htmlFor="apiKey"
-              className="text-xs font-semibold text-slate-200 flex items-center gap-1.5"
-            >
-              <KeyRound className="w-3.5 h-3.5 text-blue-400" />
-              Chave de API do Field Control (X-Api-Key)
-            </Label>
-            <Input
-              id="apiKey"
-              type="password"
-              autoComplete="off"
-              placeholder={
-                config.conectado
-                  ? '•••••••• (já configurada — deixe em branco para manter)'
-                  : 'Cole aqui a chave da API do Field Control'
-              }
-              value={apiKey}
-              onChange={(e) => setApiKey(e.target.value)}
-              className="bg-[#081120] border-[#1E3A5F] text-white placeholder:text-slate-500 focus-visible:ring-blue-500 focus-visible:border-blue-500 text-sm h-10"
-            />
-            <p className="text-[11px] text-slate-400">
-              A chave é armazenada apenas no servidor (coleção <code>configuracoes</code>) e é
-              enviada como <span className="font-mono text-blue-300">X-Api-Key</span> pelo proxy.
-              Nunca fica no navegador nem volta em nenhuma resposta.
-            </p>
-          </div>
-
-          {/* Campo User-Agent */}
-          <div className="space-y-1.5">
-            <Label htmlFor="userAgent" className="text-xs font-semibold text-slate-200">
-              User-Agent da Aplicação
-            </Label>
-            <Input
-              id="userAgent"
-              type="text"
-              autoComplete="off"
-              placeholder={USER_AGENT_PADRAO}
-              value={userAgent}
-              onChange={(e) => setUserAgent(e.target.value)}
-              className="bg-[#081120] border-[#1E3A5F] text-white placeholder:text-slate-500 focus-visible:ring-blue-500 text-sm h-10"
-            />
-            <p className="text-[11px] text-slate-400">
-              Identificador enviado no cabeçalho das requisições REST. Padrão:{' '}
-              <span className="font-mono text-blue-300">{USER_AGENT_PADRAO}</span>
-            </p>
-          </div>
-
-          {/* Campo Intervalo de Atualização */}
-          <div className="space-y-1.5">
-            <Label
-              htmlFor="intervalo"
-              className="text-xs font-semibold text-slate-200 flex items-center gap-1.5"
-            >
-              <RefreshCw className="w-3.5 h-3.5 text-blue-400" />
-              Intervalo de Atualização Automática (segundos)
-            </Label>
-            <Input
-              id="intervalo"
-              type="number"
-              min={5}
-              max={600}
-              inputMode="numeric"
-              value={intervaloSegundos}
-              onChange={(e) => setIntervaloSegundos(Number(e.target.value))}
-              className="bg-[#081120] border-[#1E3A5F] text-white placeholder:text-slate-500 focus-visible:ring-blue-500 text-sm h-10"
-            />
-            <p className="text-[11px] text-slate-400">
-              Tempo em segundos para re-consultar os técnicos e status de chamados em tempo real
-              (recomendado: 30s).
-            </p>
-          </div>
-
-          {erro && (
-            <p className="text-xs text-red-400 bg-red-500/10 border border-red-500/30 rounded px-3 py-2">
-              {erro}
-            </p>
-          )}
-
-          <DialogFooter className="pt-3 gap-2 sm:gap-0 border-t border-[#1E3A5F]">
-            <Button
-              type="button"
-              variant="outline"
-              onClick={closeModal}
-              className="bg-transparent border-[#1E3A5F] text-slate-300 hover:bg-[#1E3A5F]/40 hover:text-white"
-            >
-              Cancelar
-            </Button>
-            <Button
-              type="submit"
-              disabled={salvando}
-              className="bg-blue-600 hover:bg-blue-500 text-white font-semibold transition-colors"
-            >
-              {salvando ? (
-                <>
-                  <Loader2 className="w-4 h-4 mr-1 animate-spin" /> Salvando...
-                </>
-              ) : (
-                'Salvar e Conectar'
-              )}
-            </Button>
-          </DialogFooter>
-        </form>
+            <TabsContent value="api-rest" className="mt-4">
+              <AbaApiRest status={status} conectado={config.conectado} onMudanca={aoMudar} />
+            </TabsContent>
+            <TabsContent value="webhook" className="mt-4">
+              <AbaWebhook status={status} onMudanca={aoMudar} />
+            </TabsContent>
+            <TabsContent value="metas" className="mt-4">
+              <AbaMetas onMetasSalvas={aoMudar} />
+            </TabsContent>
+            <TabsContent value="logs" className="mt-4">
+              <AbaLogs />
+            </TabsContent>
+          </Tabs>
+        )}
       </DialogContent>
     </Dialog>
   )
 }
+
+export default ApiConfigModal

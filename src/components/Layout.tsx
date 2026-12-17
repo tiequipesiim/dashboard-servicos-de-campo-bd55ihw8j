@@ -1,6 +1,6 @@
 import { Outlet } from 'react-router-dom'
 import { Header, MobileNavTabs } from './Header'
-import { ApiConfigModal } from './ApiConfigModal'
+import ApiConfigModal from './ApiConfigModal'
 
 export default function Layout() {
   return (
