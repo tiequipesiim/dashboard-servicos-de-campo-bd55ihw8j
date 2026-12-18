@@ -21,36 +21,93 @@ const TILE_URL = TILE_URL_ENV && TILE_URL_ENV.length > 0 ? TILE_URL_ENV : TILE_U
 const TILE_ATRIBUICAO =
   '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> — Colaboradores'
 
-// Zoom mínimo para exibir os nomes dos municípios (rótulos).
-const ZOOM_MINIMO_ROTULOS = 9
+// Zoom a partir do qual a classe de "zoom baixo" some (era o gatilho dos rótulos).
+const ZOOM_ROTULOS = 9
 
-// Enquadramento inicial FORÇADO na RMSP: ignore qualquer fitBounds automático.
+// Enquadramento inicial FORÇADO no centro de SP: ignore qualquer fitBounds
+// automático (pedido do usuário: manter [-23.5505, -46.6333] zoom 11).
 const CENTRO_SP: L.LatLngExpression = [-23.5505, -46.6333]
 const ZOOM_INICIAL = 11
-// Zoom mínimo 9: em 8 a Grande SP fica pequena demais e os rótulos somem.
-const ZOOM_MINIMO = 9
+// Zoom mínimo 4: permite afastar até ver o Brasil inteiro no rodapé de zoom
+// (deve casar com ZOOM_MINIMO de MapaTempoReal.tsx).
+const ZOOM_MINIMO = 4
 const ZOOM_MAXIMO = 18
 
-// Caixa razoável ao redor da Grande SP. Pontos fora dela (ex.: lat/lng 0 do
-// banco, quando o técnico ainda não reportou posição) são descartados da
-// exibição em vez de deslocar o enquadramento.
+// FEATURE FLAG (pedido: "desative/remova a camada de polígonos"). false = o mapa
+// abre SEM os contornos azuis e SEM os rótulos dos municípios; basta trocar para
+// true para religar a malha local embutida em malhaRmsp.ts.
+const MALHA_ATIVA = false
+
+// Caixa razoável ao redor da Grande SP. Registros fora dela não são descartados
+// em silêncio: são CLASSIFICADOS (ver EstadoPonto) e os de coordenada válida
+// podem ser exibidos via toggle "Mostrar pontos fora da RMSP".
 const CAIXA_RMSP = { latMin: -24.1, latMax: -23.2, lngMin: -47.0, lngMax: -45.9 }
 const dentroDaRmsp = (lat: number, lng: number) =>
-  temCoord(lat, lng) &&
   lat >= CAIXA_RMSP.latMin &&
   lat <= CAIXA_RMSP.latMax &&
   lng >= CAIXA_RMSP.lngMin &&
   lng <= CAIXA_RMSP.lngMax
 
+const temCoord = (lat: number, lng: number) => Number.isFinite(lat) && Number.isFinite(lng)
+
+// Estado de cada registro no mapa: "dentro" (na caixa RMSP), "fora" (coordenada
+// válida, mas fora da caixa — exibível ao ligar o toggle) ou "semGps" (0,0,
+// ausente ou implausível — nunca exibido, apenas contado no aviso).
+export type EstadoPonto = 'dentro' | 'fora' | 'semGps'
+
+export interface ContagensPontos {
+  dentro: number
+  fora: number
+  semGps: number
+}
+
+export interface ClassificacaoPontos {
+  tecnicos: Record<string, EstadoPonto>
+  chamados: Record<string, EstadoPonto>
+  contagens: ContagensPontos
+}
+
+const estadoDe = (lat: number, lng: number): EstadoPonto => {
+  if (!temCoord(lat, lng)) return 'semGps'
+  // (0,0) do banco = técnico ainda sem tracking; descarta também lixo fora dos
+  // limites geográficos plausíveis da Terra.
+  if ((lat === 0 && lng === 0) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return 'semGps'
+  return dentroDaRmsp(lat, lng) ? 'dentro' : 'fora'
+}
+
+// Classifica técnicos e chamados uma única vez; usado tanto para desenhar o
+// mapa quanto para o aviso de contagem no painel (MapaTempoReal).
+export const classificarPontos = (
+  tecnicos: Tecnico[],
+  chamados: ChamadoAberto[],
+): ClassificacaoPontos => {
+  const tecnicosClass: Record<string, EstadoPonto> = {}
+  const chamadosClass: Record<string, EstadoPonto> = {}
+  const contagens: ContagensPontos = { dentro: 0, fora: 0, semGps: 0 }
+  tecnicos.forEach((t) => {
+    const estado = estadoDe(t.localizacaoAtual.lat, t.localizacaoAtual.lng)
+    tecnicosClass[t.id] = estado
+    contagens[estado] += 1
+  })
+  chamados.forEach((c) => {
+    const estado = estadoDe(c.lat, c.lng)
+    chamadosClass[c.id] = estado
+    contagens[estado] += 1
+  })
+  return { tecnicos: tecnicosClass, chamados: chamadosClass, contagens }
+}
+
 interface MapaCamadaProps {
   tecnicos: Tecnico[]
   chamadosAbertos: ChamadoAberto[]
   filtroRotas: boolean
+  /** Exibe também pontos com coordenada válida FORA da caixa RMSP. */
+  mostrarForaRmsp: boolean
   mapaRef: React.RefObject<LeafletMap | null>
   onZoom: (zoom: number) => void
+  /** Recebe as contagens chegada/dentro/fora/semGps para o aviso do painel. */
+  onContagens?: (contagens: ContagensPontos, total: number) => void
 }
-
-const temCoord = (lat: number, lng: number) => Number.isFinite(lat) && Number.isFinite(lng)
 
 // Todo texto vindo dos dados passa por aqui antes de entrar em HTML (tooltips e ícones).
 const escaparHtml = (texto: string) =>
@@ -72,14 +129,24 @@ const iconeTecnico = (iniciais: string) =>
     </div>`,
   })
 
-const iconeChamado = () =>
+const iconeTecnicoFora = (iniciais: string) =>
+  L.divIcon({
+    className: 'marcador-mapa',
+    iconSize: [28, 28],
+    iconAnchor: [14, 14],
+    html: `<div class="relative flex items-center justify-center w-7 h-7">
+      <div class="relative w-6 h-6 rounded-full bg-violet-600 border-2 border-white shadow-lg flex items-center justify-center text-[9px] font-bold text-white">${escaparHtml(iniciais)}</div>
+    </div>`,
+  })
+
+const iconeChamado = (fora = false) =>
   L.divIcon({
     className: 'marcador-mapa',
     iconSize: [28, 28],
     iconAnchor: [14, 14],
     html: `<div class="relative flex items-center justify-center w-7 h-7">
       <span class="motion-safe:animate-ping absolute inline-flex h-7 w-7 rounded-full bg-amber-400 opacity-40"></span>
-      <div class="relative w-6 h-6 rounded-full bg-amber-500 border-2 border-white shadow-lg flex items-center justify-center text-[11px] font-bold text-white">!</div>
+      <div class="relative w-6 h-6 rounded-full ${fora ? 'bg-violet-500' : 'bg-amber-500'} border-2 border-white shadow-lg flex items-center justify-center text-[11px] font-bold text-white">!</div>
     </div>`,
   })
 
@@ -106,32 +173,45 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
   tecnicos,
   chamadosAbertos,
   filtroRotas,
+  mostrarForaRmsp,
   mapaRef,
   onZoom,
+  onContagens,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null)
   const camadaDadosRef = useRef<LayerGroup | null>(null)
   const onZoomRef = useRef(onZoom)
   onZoomRef.current = onZoom
+  const onContagensRef = useRef(onContagens)
+  onContagensRef.current = onContagens
 
-  // Dev: contador de chegada vs. aprovação no filtro da caixa RMSP, exibido no
-  // console em desenvolvimento para diagnosticar pinos que "sumiram".
+  // Classificação única (chegou vs. dentro vs. fora vs. sem GPS), compartilhada
+  // pelo log [Mapa], pelo desenho dos pinos e pelo aviso do painel.
+  const classificacao = React.useMemo(
+    () => classificarPontos(tecnicos, chamadosAbertos),
+    [tecnicos, chamadosAbertos],
+  )
+
+  // Log [Mapa] + callback de contagens para o aviso discreto do painel.
   useEffect(() => {
+    const { contagens } = classificacao
+    const total = tecnicos.length + chamadosAbertos.length
+    onContagensRef.current?.(contagens, total)
     if (!import.meta.env.DEV) return
-    const tecnicosOk = tecnicos.filter((t) =>
-      dentroDaRmsp(t.localizacaoAtual.lat, t.localizacaoAtual.lng),
-    ).length
-    const chamadosOk = chamadosAbertos.filter((c) => dentroDaRmsp(c.lat, c.lng)).length
     console.info(
-      `[Mapa] técnicos ${tecnicosOk}/${tecnicos.length} • chamados ${chamadosOk}/${chamadosAbertos.length} dentro da caixa RMSP`,
+      `[Mapa] chegou ${total} • dentro RMSP ${contagens.dentro} • fora ${contagens.fora} • sem GPS ${contagens.semGps}`,
     )
-    if (tecnicos.length > 0 && tecnicosOk === 0) {
-      console.warn('[Mapa] Nenhum técnico passou no filtro RMSP — confira lat/lng (invertidas?)')
+    if (contagens.semGps > 0) {
+      console.warn(
+        `[Mapa] ${contagens.semGps} registro(s) sem GPS (0,0 ou ausente) — não aparecem no mapa`,
+      )
     }
-    if (chamadosAbertos.length > 0 && chamadosOk === 0) {
-      console.warn('[Mapa] Nenhum chamado passou no filtro RMSP — confira lat/lng (invertidas?)')
+    if (contagens.fora > 0) {
+      console.info(
+        `[Mapa] ${contagens.fora} ponto(s) válido(s) fora da RMSP — visíveis com o toggle "Mostrar pontos fora da RMSP"`,
+      )
     }
-  }, [tecnicos, chamadosAbertos])
+  }, [classificacao, tecnicos.length, chamadosAbertos.length])
 
   // Cria o mapa Leaflet uma única vez e o destrói ao desmontar.
   useEffect(() => {
@@ -155,7 +235,7 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
       attribution: TILE_ATRIBUICAO,
       maxZoom: 19,
       crossOrigin: true,
-      // Fallback claro: se o tile falhar, o painel escuro + malha local permanecem.
+      // Fallback claro: se o tile falhar, o painel escuro permanece visível.
       errorTileUrl:
         'data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==',
     }).addTo(mapa)
@@ -163,7 +243,7 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
 
     const aoMudarZoom = () => {
       const zoom = mapa.getZoom()
-      el.classList.toggle('mapa-zoom-baixo', zoom < ZOOM_MINIMO_ROTULOS)
+      el.classList.toggle('mapa-zoom-baixo', zoom < ZOOM_ROTULOS)
       // Passa o zoom REAL (Leaflet pode estar em fração com zoomSnap 0.5);
       // o arredondamento acontece só na exibição, não no estado interno.
       onZoomRef.current(zoom)
@@ -174,21 +254,20 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
     camadaDadosRef.current = L.layerGroup().addTo(mapa)
     mapaRef.current = mapa
 
-    // Pane dedicado à malha municipal: acima dos tiles (zIndex 200) e abaixo
-    // dos overlays/marcadores (400/600) — contornos nunca cobrem os pinos.
-    mapa.createPane('malha-rmsp')
-    const paneMalha = mapa.getPane('malha-rmsp')
-    if (paneMalha) {
-      paneMalha.style.zIndex = '350'
-      paneMalha.style.pointerEvents = 'none'
-    }
+    if (MALHA_ATIVA) {
+      // Pane dedicado à malha municipal: acima dos tiles (zIndex 200) e abaixo
+      // dos overlays/marcadores (400/600) — contornos nunca cobrem os pinos.
+      mapa.createPane('malha-rmsp')
+      const paneMalha = mapa.getPane('malha-rmsp')
+      if (paneMalha) {
+        paneMalha.style.zIndex = '350'
+        paneMalha.style.pointerEvents = 'none'
+      }
 
-    // Malha municipal local (sem rede). MALHA_RMSP é um array de { nome, anel }
-    // com anel em [lat, lng] — NÃO é GeoJSON (que seria [lng, lat]). Desenhamos
-    // explicitamente com L.polygon, que espera [lat, lng], no pane 'malha-rmsp'.
-    const camadaMalha = L.layerGroup([], { pane: 'malha-rmsp' }).addTo(mapa)
-    const desenharMalha = () => {
-      camadaMalha.clearLayers()
+      // Malha municipal local (sem rede). MALHA_RMSP é um array de { nome, anel }
+      // com anel em [lat, lng] — NÃO é GeoJSON (que seria [lng, lat]). Desenhamos
+      // explicitamente com L.polygon, que espera [lat, lng], no pane 'malha-rmsp'.
+      const camadaMalha = L.layerGroup([], { pane: 'malha-rmsp' }).addTo(mapa)
       MALHA_RMSP.forEach((municipio: MunicipioMalha) => {
         L.polygon(municipio.anel, {
           pane: 'malha-rmsp',
@@ -218,7 +297,6 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
         }).addTo(camadaMalha)
       })
     }
-    desenharMalha()
 
     // Redimensionamento correto: mount, ResizeObserver do contêiner e mudanças de layout.
     const invalidarTamanho = () => mapa.invalidateSize()
@@ -228,7 +306,7 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
     const janela = window as Window & { __mapaInvalidarTamanho?: () => void }
     janela.__mapaInvalidarTamanho = invalidarTamanho
 
-    // Enquadra a Grande SP uma única vez após o primeiro layout estável.
+    // Enquadra o centro de SP uma única vez após o primeiro layout estável.
     const rafEnquadramento = requestAnimationFrame(() => {
       mapa.invalidateSize()
       mapa.setView(CENTRO_SP, ZOOM_INICIAL, { animate: false })
@@ -245,7 +323,8 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
     }
   }, [mapaRef])
 
-  // Redesenha técnicos, chamados e rotas sempre que os dados ou o filtro mudam.
+  // Redesenha técnicos, chamados e rotas sempre que os dados, o filtro ou o
+  // toggle "mostrar fora da RMSP" mudarem.
   useEffect(() => {
     const mapa = mapaRef.current
     const camada = camadaDadosRef.current
@@ -254,19 +333,22 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
     // Alternar rotas/painel pode mudar o layout: garante escala correta.
     mapa.invalidateSize()
 
-    // Só entram no mapa pontos dentro da caixa da Grande SP (descarta lat/lng
-    // zerados do banco e coordenadas de fora da região).
-    const tecnicosValidos = tecnicos.filter((t) =>
-      dentroDaRmsp(t.localizacaoAtual.lat, t.localizacaoAtual.lng),
-    )
-    const chamadosValidos = chamadosAbertos.filter((c) => dentroDaRmsp(c.lat, c.lng))
+    const { tecnicos: estadoTecnicos, chamados: estadoChamados } = classificacao
+    const exibir = (estado: EstadoPonto) =>
+      estado === 'dentro' || (mostrarForaRmsp && estado === 'fora')
 
-    // Rotas tracejadas: técnico i -> chamado i (até três, como antes).
+    const tecnicosExibidos = tecnicos.filter((t) => exibir(estadoTecnicos[t.id]))
+    const chamadosExibidos = chamadosAbertos.filter((c) => exibir(estadoChamados[c.id]))
+
+    // Rotas tracejadas: técnico i -> chamado i (até três, como antes) — só entre
+    // pontos DENTRO da RMSP (fora, as rotas cruzariam o país sem sentido).
     if (filtroRotas) {
-      const quantidade = Math.min(tecnicosValidos.length, chamadosValidos.length, 3)
+      const tecnicosRota = tecnicos.filter((t) => estadoTecnicos[t.id] === 'dentro')
+      const chamadosRota = chamadosAbertos.filter((c) => estadoChamados[c.id] === 'dentro')
+      const quantidade = Math.min(tecnicosRota.length, chamadosRota.length, 3)
       for (let i = 0; i < quantidade; i++) {
-        const tec = tecnicosValidos[i]
-        const ch = chamadosValidos[i]
+        const tec = tecnicosRota[i]
+        const ch = chamadosRota[i]
         L.polyline(
           [
             [tec.localizacaoAtual.lat, tec.localizacaoAtual.lng],
@@ -283,10 +365,12 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
       }
     }
 
-    const iconeCh = iconeChamado()
-    tecnicosValidos.forEach((tec) => {
+    const iconeChDentro = iconeChamado(false)
+    const iconeChFora = iconeChamado(true)
+    tecnicosExibidos.forEach((tec) => {
+      const estado = estadoTecnicos[tec.id]
       L.marker([tec.localizacaoAtual.lat, tec.localizacaoAtual.lng], {
-        icon: iconeTecnico(tec.iniciais),
+        icon: estado === 'fora' ? iconeTecnicoFora(tec.iniciais) : iconeTecnico(tec.iniciais),
         keyboard: false,
       })
         .bindTooltip(htmlTecnico(tec), {
@@ -296,8 +380,12 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
         })
         .addTo(camada)
     })
-    chamadosValidos.forEach((ch) => {
-      L.marker([ch.lat, ch.lng], { icon: iconeCh, keyboard: false })
+    chamadosExibidos.forEach((ch) => {
+      const estado = estadoChamados[ch.id]
+      L.marker([ch.lat, ch.lng], {
+        icon: estado === 'fora' ? iconeChFora : iconeChDentro,
+        keyboard: false,
+      })
         .bindTooltip(htmlChamado(ch), {
           direction: 'top',
           offset: [0, -12],
@@ -305,7 +393,7 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
         })
         .addTo(camada)
     })
-  }, [tecnicos, chamadosAbertos, filtroRotas, mapaRef])
+  }, [tecnicos, chamadosAbertos, filtroRotas, mostrarForaRmsp, classificacao, mapaRef])
 
   return (
     <div

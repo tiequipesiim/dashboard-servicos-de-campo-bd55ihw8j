@@ -2,27 +2,38 @@ import React, { useCallback, useRef, useState } from 'react'
 import type { Map as LeafletMap } from 'leaflet'
 import { Navigation, Plus, Minus, Layers } from 'lucide-react'
 import { Tecnico, ChamadoAberto } from '@/types/fieldService'
-import { MapaCamada } from '@/components/dashboard/MapaCamada'
+import { MapaCamada, classificarPontos } from '@/components/dashboard/MapaCamada'
 
 interface MapaTempoRealProps {
   tecnicos: Tecnico[]
   chamadosAbertos: ChamadoAberto[]
 }
 
-// Zoom mínimo 9: em 8 a Grande SP fica pequena demais e os rótulos somem
-// (deve casar com ZOOM_MINIMO de MapaCamada.tsx).
-const ZOOM_MINIMO = 9
+// Zoom mínimo 4: afasta até ver o Brasil inteiro (deve casar com ZOOM_MINIMO de
+// MapaCamada.tsx).
+const ZOOM_MINIMO = 4
 const ZOOM_MAXIMO = 18
 const ZOOM_INICIAL = 11
 
 export const MapaTempoReal: React.FC<MapaTempoRealProps> = ({ tecnicos, chamadosAbertos }) => {
   const [zoomLevel, setZoomLevel] = useState(ZOOM_INICIAL)
   const [filtroRotas, setFiltroRotas] = useState(true)
+  const [mostrarForaRmsp, setMostrarForaRmsp] = useState(false)
   const mapaRef = useRef<LeafletMap | null>(null)
 
   // Guarda o zoom REAL do Leaflet (pode vir fracionado, ex. 10.5, por zoomSnap 0.5);
   // o arredondamento é só na exibição do rodapé — o estado nunca mente.
   const aoMudarZoom = useCallback((zoom: number) => setZoomLevel(zoom), [])
+
+  // Mesma função de classificação usada dentro do MapaCamada (memorizada lá);
+  // aqui serve só para o aviso discreto de contagem no painel — a fonte da
+  // verdade do desenho continua sendo o MapaCamada.
+  const contagens = React.useMemo(
+    () => classificarPontos(tecnicos, chamadosAbertos).contagens,
+    [tecnicos, chamadosAbertos],
+  )
+
+  const temAviso = contagens.semGps > 0 || contagens.fora > 0
 
   return (
     <div className="bg-[#0E1F38] rounded-xl border border-[#1E3A5F] flex flex-col h-full shadow-lg overflow-hidden relative">
@@ -60,11 +71,12 @@ export const MapaTempoReal: React.FC<MapaTempoRealProps> = ({ tecnicos, chamados
       </div>
 
       {/* Área do Mapa Real (Leaflet, tema escuro) */}
-      <div className="flex-1 relative w-full h-[400px] md:h-full bg-[#081120] overflow-hidden">
+      <div className="flex-1 relative w-full h-[400px] md:h-full bg-[#0E1F38] overflow-hidden">
         <MapaCamada
           tecnicos={tecnicos}
           chamadosAbertos={chamadosAbertos}
           filtroRotas={filtroRotas}
+          mostrarForaRmsp={mostrarForaRmsp}
           mapaRef={mapaRef}
           onZoom={aoMudarZoom}
         />
@@ -87,41 +99,76 @@ export const MapaTempoReal: React.FC<MapaTempoRealProps> = ({ tecnicos, chamados
             </span>
             <span className="text-slate-300 font-medium">Chamado aberto</span>
           </div>
+          {mostrarForaRmsp && (
+            <div className="flex items-center gap-2">
+              <span className="w-3 h-3 rounded-full bg-violet-500 ring-2 ring-violet-400/40 flex items-center justify-center text-[8px] font-bold text-white">
+                •
+              </span>
+              <span className="text-slate-300 font-medium">Ponto fora da RMSP</span>
+            </div>
+          )}
           <div className="flex items-center gap-2">
             <span className="w-4 h-0.5 border-t-2 border-dashed border-blue-400" />
             <span className="text-slate-300 font-medium">Rota ativa</span>
           </div>
         </div>
 
-        {/* Controles de Zoom (Canto Inferior Direito) */}
-        <div className="absolute bottom-3 right-3 z-20 flex flex-col gap-1.5 bg-[#0A1628]/90 backdrop-blur-md p-1 rounded-lg border border-[#1E3A5F] shadow-lg">
-          <button
-            type="button"
-            onClick={() => mapaRef.current?.zoomIn()}
-            disabled={zoomLevel >= ZOOM_MAXIMO}
-            aria-label="Aumentar zoom"
-            title="Aumentar zoom"
-            className="p-1.5 rounded text-slate-300 hover:bg-[#1E3A5F] hover:text-white transition-colors disabled:opacity-40 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
-          >
-            <Plus className="w-4 h-4" />
-          </button>
-          <div className="h-[1px] bg-[#1E3A5F]" />
-          <button
-            type="button"
-            onClick={() => mapaRef.current?.zoomOut()}
-            disabled={zoomLevel <= ZOOM_MINIMO}
-            aria-label="Diminuir zoom"
-            title="Diminuir zoom"
-            className="p-1.5 rounded text-slate-300 hover:bg-[#1E3A5F] hover:text-white transition-colors disabled:opacity-40 disabled:pointer-events-none focus-visible:ring-2 focus-visible:ring-blue-400"
-          >
-            <Minus className="w-4 h-4" />
-          </button>
-        </div>
+        {/* Aviso discreto de contagem + toggle de pontos fora da RMSP */}
+        {temAviso && (
+          <div className="absolute top-3 left-3 z-20 bg-[#0A1628]/95 backdrop-blur-md px-3 py-2 rounded-lg border border-[#1E3A5F] shadow-xl text-[11px] space-y-1.5 max-w-[240px]">
+            <p className="text-slate-300">
+              {contagens.semGps > 0 && (
+                <>
+                  <span className="font-semibold text-amber-300">{contagens.semGps}</span> registro
+                  {contagens.semGps > 1 ? 's' : ''} sem GPS
+                  {contagens.fora > 0 ? ' • ' : ''}
+                </>
+              )}
+              {contagens.fora > 0 && (
+                <>
+                  <span className="font-semibold text-violet-300">{contagens.fora}</span> fora da
+                  RMSP
+                </>
+              )}
+            </p>
+            {contagens.fora > 0 && (
+              <label className="flex items-center gap-2 cursor-pointer text-slate-300 hover:text-white">
+                <input
+                  type="checkbox"
+                  checked={mostrarForaRmsp}
+                  onChange={(e) => setMostrarForaRmsp(e.target.checked)}
+                  className="accent-violet-500 h-3.5 w-3.5"
+                />
+                Mostrar pontos fora da RMSP
+              </label>
+            )}
+          </div>
+        )}
+      </div>
 
-        {/* Rótulo da Região Operacional */}
-        <div className="absolute bottom-3 left-3 z-20 bg-[#0A1628]/80 backdrop-blur-sm px-2.5 py-1 rounded border border-[#1E3A5F] text-[11px] font-mono text-slate-400">
-          São Paulo / SP • Zoom: {Math.round(zoomLevel)}x
-        </div>
+      {/* Controles de Zoom (Canto Inferior Direito) */}
+      <div className="absolute bottom-3 right-3 z-20 flex flex-col gap-1.5 bg-[#0A1628]/90 backdrop-blur-md p-1 rounded-lg border border-[#1E3A5F] shadow-lg">
+        <button
+          type="button"
+          onClick={() => mapaRef.current?.zoomIn()}
+          disabled={zoomLevel >= ZOOM_MAXIMO}
+          aria-label="Aumentar zoom"
+          title="Aumentar zoom"
+          className="p-1.5 rounded text-slate-300 hover:bg-[#1E3A5F] hover:text-white transition-colors disabled:opacity-40 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+        >
+          <Plus className="w-4 h-4" />
+        </button>
+        <div className="h-[1px] bg-[#1E3A5F]" />
+        <button
+          type="button"
+          onClick={() => mapaRef.current?.zoomOut()}
+          disabled={zoomLevel <= ZOOM_MINIMO}
+          aria-label="Diminuir zoom"
+          title="Diminuir zoom"
+          className="p-1.5 rounded text-slate-300 hover:bg-[#1E3A5F] hover:text-white transition-colors disabled:opacity-40 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+        >
+          <Minus className="w-4 h-4" />
+        </button>
       </div>
     </div>
   )
