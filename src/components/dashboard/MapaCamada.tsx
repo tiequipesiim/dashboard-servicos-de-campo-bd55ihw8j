@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from 'react'
 import L, { type Map as LeafletMap, type LayerGroup } from 'leaflet'
 import { Tecnico, ChamadoAberto } from '@/types/fieldService'
-import { MALHA_RMSP } from '@/components/dashboard/malhaRmsp'
+import { MALHA_RMSP, type MunicipioMalha } from '@/components/dashboard/malhaRmsp'
 import 'leaflet/dist/leaflet.css'
 import './mapa-leaflet.css'
 
@@ -27,7 +27,8 @@ const ZOOM_MINIMO_ROTULOS = 9
 // Enquadramento inicial FORÇADO na RMSP: ignore qualquer fitBounds automático.
 const CENTRO_SP: L.LatLngExpression = [-23.5505, -46.6333]
 const ZOOM_INICIAL = 11
-const ZOOM_MINIMO = 8
+// Zoom mínimo 9: em 8 a Grande SP fica pequena demais e os rótulos somem.
+const ZOOM_MINIMO = 9
 const ZOOM_MAXIMO = 18
 
 // Caixa razoável ao redor da Grande SP. Pontos fora dela (ex.: lat/lng 0 do
@@ -48,8 +49,6 @@ interface MapaCamadaProps {
   mapaRef: React.RefObject<LeafletMap | null>
   onZoom: (zoom: number) => void
 }
-
-type DadosGeoJson = Parameters<typeof L.geoJSON>[0]
 
 const temCoord = (lat: number, lng: number) => Number.isFinite(lat) && Number.isFinite(lng)
 
@@ -115,6 +114,25 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
   const onZoomRef = useRef(onZoom)
   onZoomRef.current = onZoom
 
+  // Dev: contador de chegada vs. aprovação no filtro da caixa RMSP, exibido no
+  // console em desenvolvimento para diagnosticar pinos que "sumiram".
+  useEffect(() => {
+    if (!import.meta.env.DEV) return
+    const tecnicosOk = tecnicos.filter((t) =>
+      dentroDaRmsp(t.localizacaoAtual.lat, t.localizacaoAtual.lng),
+    ).length
+    const chamadosOk = chamadosAbertos.filter((c) => dentroDaRmsp(c.lat, c.lng)).length
+    console.info(
+      `[Mapa] técnicos ${tecnicosOk}/${tecnicos.length} • chamados ${chamadosOk}/${chamadosAbertos.length} dentro da caixa RMSP`,
+    )
+    if (tecnicos.length > 0 && tecnicosOk === 0) {
+      console.warn('[Mapa] Nenhum técnico passou no filtro RMSP — confira lat/lng (invertidas?)')
+    }
+    if (chamadosAbertos.length > 0 && chamadosOk === 0) {
+      console.warn('[Mapa] Nenhum chamado passou no filtro RMSP — confira lat/lng (invertidas?)')
+    }
+  }, [tecnicos, chamadosAbertos])
+
   // Cria o mapa Leaflet uma única vez e o destrói ao desmontar.
   useEffect(() => {
     const el = containerRef.current
@@ -146,7 +164,9 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
     const aoMudarZoom = () => {
       const zoom = mapa.getZoom()
       el.classList.toggle('mapa-zoom-baixo', zoom < ZOOM_MINIMO_ROTULOS)
-      onZoomRef.current(Math.round(zoom))
+      // Passa o zoom REAL (Leaflet pode estar em fração com zoomSnap 0.5);
+      // o arredondamento acontece só na exibição, não no estado interno.
+      onZoomRef.current(zoom)
     }
     mapa.on('zoomend', aoMudarZoom)
     aoMudarZoom()
@@ -163,36 +183,42 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
       paneMalha.style.pointerEvents = 'none'
     }
 
-    // Malha municipal local (sem rede): silhuetas + rótulos por zoom.
-    const camadaMalha = L.geoJSON(MALHA_RMSP as unknown as DadosGeoJson, {
-      pane: 'malha-rmsp',
-      interactive: false,
-      style: {
-        color: '#60A5FA',
-        weight: 1.5,
-        opacity: 0.9,
-        fillColor: '#3B82F6',
-        fillOpacity: 0.07,
-      },
-    }).addTo(mapa)
-    MALHA_RMSP.forEach((municipio) => {
-      const centroide = municipio.anel.reduce(
-        (acc, [lat, lng]) =>
-          [acc[0] + lat / municipio.anel.length, acc[1] + lng / municipio.anel.length] as [
-            number,
-            number,
-          ],
-        [0, 0] as [number, number],
-      )
-      L.marker(centroide, {
-        interactive: false,
-        icon: L.divIcon({
-          className: 'marcador-mapa rotulo-municipio-marcador',
-          iconSize: [0, 0],
-          html: `<span class="rotulo-municipio">${escaparHtml(municipio.nome)}</span>`,
-        }),
-      }).addTo(camadaMalha)
-    })
+    // Malha municipal local (sem rede). MALHA_RMSP é um array de { nome, anel }
+    // com anel em [lat, lng] — NÃO é GeoJSON (que seria [lng, lat]). Desenhamos
+    // explicitamente com L.polygon, que espera [lat, lng], no pane 'malha-rmsp'.
+    const camadaMalha = L.layerGroup([], { pane: 'malha-rmsp' }).addTo(mapa)
+    const desenharMalha = () => {
+      camadaMalha.clearLayers()
+      MALHA_RMSP.forEach((municipio: MunicipioMalha) => {
+        L.polygon(municipio.anel, {
+          pane: 'malha-rmsp',
+          interactive: false,
+          color: '#60A5FA',
+          weight: 2,
+          opacity: 0.95,
+          fillColor: '#3B82F6',
+          fillOpacity: 0.12,
+        }).addTo(camadaMalha)
+
+        const centroide = municipio.anel.reduce(
+          (acc, [lat, lng]) =>
+            [acc[0] + lat / municipio.anel.length, acc[1] + lng / municipio.anel.length] as [
+              number,
+              number,
+            ],
+          [0, 0] as [number, number],
+        )
+        L.marker(centroide, {
+          interactive: false,
+          icon: L.divIcon({
+            className: 'marcador-mapa rotulo-municipio-marcador',
+            iconSize: [0, 0],
+            html: `<span class="rotulo-municipio">${escaparHtml(municipio.nome)}</span>`,
+          }),
+        }).addTo(camadaMalha)
+      })
+    }
+    desenharMalha()
 
     // Redimensionamento correto: mount, ResizeObserver do contêiner e mudanças de layout.
     const invalidarTamanho = () => mapa.invalidateSize()
