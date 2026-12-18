@@ -19,17 +19,27 @@ const TILE_URL_PADRAO = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'
 const TILE_URL_ENV = (import.meta.env.VITE_MAP_TILE_URL as string | undefined)?.trim()
 const TILE_URL = TILE_URL_ENV && TILE_URL_ENV.length > 0 ? TILE_URL_ENV : TILE_URL_PADRAO
 const TILE_ATRIBUICAO =
-  '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+  '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> — Colaboradores'
 
 // Zoom mínimo para exibir os nomes dos municípios (rótulos).
 const ZOOM_MINIMO_ROTULOS = 9
 
-// Enquadramento inicial: Grande São Paulo (operação), não zoom 7x afastado.
-const CENTRO_SP: L.LatLngExpression = [-23.55, -46.64]
-const ZOOM_INICIAL = 10
+// Enquadramento inicial FORÇADO na RMSP: ignore qualquer fitBounds automático.
+const CENTRO_SP: L.LatLngExpression = [-23.5505, -46.6333]
+const ZOOM_INICIAL = 11
 const ZOOM_MINIMO = 8
 const ZOOM_MAXIMO = 18
-const ZOOM_ENQUADRAMENTO_MAX = 12
+
+// Caixa razoável ao redor da Grande SP. Pontos fora dela (ex.: lat/lng 0 do
+// banco, quando o técnico ainda não reportou posição) são descartados da
+// exibição em vez de deslocar o enquadramento.
+const CAIXA_RMSP = { latMin: -24.1, latMax: -23.2, lngMin: -47.0, lngMax: -45.9 }
+const dentroDaRmsp = (lat: number, lng: number) =>
+  temCoord(lat, lng) &&
+  lat >= CAIXA_RMSP.latMin &&
+  lat <= CAIXA_RMSP.latMax &&
+  lng >= CAIXA_RMSP.lngMin &&
+  lng <= CAIXA_RMSP.lngMax
 
 interface MapaCamadaProps {
   tecnicos: Tecnico[]
@@ -102,7 +112,6 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement>(null)
   const camadaDadosRef = useRef<LayerGroup | null>(null)
-  const enquadradoRef = useRef(false)
   const onZoomRef = useRef(onZoom)
   onZoomRef.current = onZoom
 
@@ -145,14 +154,25 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
     camadaDadosRef.current = L.layerGroup().addTo(mapa)
     mapaRef.current = mapa
 
+    // Pane dedicado à malha municipal: acima dos tiles (zIndex 200) e abaixo
+    // dos overlays/marcadores (400/600) — contornos nunca cobrem os pinos.
+    mapa.createPane('malha-rmsp')
+    const paneMalha = mapa.getPane('malha-rmsp')
+    if (paneMalha) {
+      paneMalha.style.zIndex = '350'
+      paneMalha.style.pointerEvents = 'none'
+    }
+
     // Malha municipal local (sem rede): silhuetas + rótulos por zoom.
     const camadaMalha = L.geoJSON(MALHA_RMSP as unknown as DadosGeoJson, {
+      pane: 'malha-rmsp',
+      interactive: false,
       style: {
-        color: '#3B82F6',
-        weight: 1,
-        opacity: 0.55,
+        color: '#60A5FA',
+        weight: 1.5,
+        opacity: 0.9,
         fillColor: '#3B82F6',
-        fillOpacity: 0.04,
+        fillOpacity: 0.07,
       },
     }).addTo(mapa)
     MALHA_RMSP.forEach((municipio) => {
@@ -208,10 +228,12 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
     // Alternar rotas/painel pode mudar o layout: garante escala correta.
     mapa.invalidateSize()
 
+    // Só entram no mapa pontos dentro da caixa da Grande SP (descarta lat/lng
+    // zerados do banco e coordenadas de fora da região).
     const tecnicosValidos = tecnicos.filter((t) =>
-      temCoord(t.localizacaoAtual.lat, t.localizacaoAtual.lng),
+      dentroDaRmsp(t.localizacaoAtual.lat, t.localizacaoAtual.lng),
     )
-    const chamadosValidos = chamadosAbertos.filter((c) => temCoord(c.lat, c.lng))
+    const chamadosValidos = chamadosAbertos.filter((c) => dentroDaRmsp(c.lat, c.lng))
 
     // Rotas tracejadas: técnico i -> chamado i (até três, como antes).
     if (filtroRotas) {
@@ -257,23 +279,6 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
         })
         .addTo(camada)
     })
-
-    // Enquadra os pontos uma única vez, quando os primeiros dados chegam
-    // (só depois do layout estável, para fitBounds não calcular errado).
-    const pontos: [number, number][] = [
-      ...tecnicosValidos.map((t): [number, number] => [
-        t.localizacaoAtual.lat,
-        t.localizacaoAtual.lng,
-      ]),
-      ...chamadosValidos.map((c): [number, number] => [c.lat, c.lng]),
-    ]
-    if (!enquadradoRef.current && pontos.length > 0) {
-      enquadradoRef.current = true
-      mapa.fitBounds(L.latLngBounds(pontos), {
-        padding: [60, 60],
-        maxZoom: ZOOM_ENQUADRAMENTO_MAX,
-      })
-    }
   }, [tecnicos, chamadosAbertos, filtroRotas, mapaRef])
 
   return (

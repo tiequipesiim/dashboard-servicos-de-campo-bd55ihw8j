@@ -11,7 +11,7 @@ interface MapaTempoRealProps {
 
 const ZOOM_MINIMO = 8
 const ZOOM_MAXIMO = 18
-const ZOOM_INICIAL = 10
+const ZOOM_INICIAL = 11
 
 export const MapaTempoReal: React.FC<MapaTempoRealProps> = ({ tecnicos, chamadosAbertos }) => {
   const [zoomLevel, setZoomLevel] = useState(ZOOM_INICIAL)
