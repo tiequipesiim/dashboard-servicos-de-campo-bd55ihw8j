@@ -9,6 +9,24 @@
   color: #60a5fa;
 }
 
+/* Tema escuro nos tiles: OpenStreetMap padrão, invertido pelo CSS.
+   Aplicado só no painel de tiles (não afeta pinos, rotas nem tooltips). */
+.mapa-tiles-dark .leaflet-tile-pane {
+  filter: invert(1) hue-rotate(180deg) brightness(0.92) contrast(0.9) saturate(0.7);
+}
+
+.mapa-tiles-dark .leaflet-tile {
+  background-color: #0b1626;
+}
+
+/* Pinos e rotas ficam em pane acima dos tiles, sem filtro. */
+.mapa-tiles-dark .leaflet-overlay-pane,
+.mapa-tiles-dark .leaflet-marker-pane,
+.mapa-tiles-dark .leaflet-tooltip-pane,
+.mapa-tiles-dark .leaflet-popup-pane {
+  filter: none;
+}
+
 .marcador-mapa {
   background: transparent;
   border: 0;
@@ -30,24 +48,31 @@
   display: none;
 }
 
-.rotulo-municipio.leaflet-tooltip {
-  background: transparent;
-  border: 0;
-  box-shadow: none;
+/* Rótulo do nome do município (marcador divIcon sobre a malha). */
+.rotulo-municipio {
+  display: inline-block;
+  transform: translate(-50%, -50%);
+  white-space: nowrap;
   color: #94a3b8;
   font-size: 10px;
   font-weight: 500;
-  padding: 0;
   text-shadow:
     0 0 3px #081120,
     0 0 3px #081120;
-  white-space: nowrap;
+  pointer-events: none;
 }
 
-.rotulo-municipio.leaflet-tooltip::before {
-  display: none;
-}
-
+/* Rótulos aparecem a partir do zoom de operação (classe no contêiner). */
 .mapa-zoom-baixo .rotulo-municipio {
-  display: none;
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    opacity 0.2s,
+    visibility 0.2s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mapa-zoom-baixo .rotulo-municipio {
+    transition: none;
+  }
 }

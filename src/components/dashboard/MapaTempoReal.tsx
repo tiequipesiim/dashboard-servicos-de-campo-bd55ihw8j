@@ -9,11 +9,12 @@ interface MapaTempoRealProps {
   chamadosAbertos: ChamadoAberto[]
 }
 
-const ZOOM_MINIMO = 7
+const ZOOM_MINIMO = 8
 const ZOOM_MAXIMO = 18
+const ZOOM_INICIAL = 10
 
 export const MapaTempoReal: React.FC<MapaTempoRealProps> = ({ tecnicos, chamadosAbertos }) => {
-  const [zoomLevel, setZoomLevel] = useState(10)
+  const [zoomLevel, setZoomLevel] = useState(ZOOM_INICIAL)
   const [filtroRotas, setFiltroRotas] = useState(true)
   const mapaRef = useRef<LeafletMap | null>(null)
 
@@ -35,9 +36,13 @@ export const MapaTempoReal: React.FC<MapaTempoRealProps> = ({ tecnicos, chamados
           </div>
         </div>
 
-        {/* Botão de alternar rotas */}
+        {/* Botão de alternar rotas (invalida o tamanho do mapa ao alternar) */}
         <button
-          onClick={() => setFiltroRotas(!filtroRotas)}
+          onClick={() => {
+            setFiltroRotas((v) => !v)
+            // Alternar o painel pode mudar o layout: garante escala correta.
+            requestAnimationFrame(() => mapaRef.current?.invalidateSize())
+          }}
           className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors ${
             filtroRotas
               ? 'bg-blue-600/20 border-blue-500 text-blue-300'
@@ -99,7 +104,7 @@ export const MapaTempoReal: React.FC<MapaTempoRealProps> = ({ tecnicos, chamados
             disabled={zoomLevel <= ZOOM_MINIMO}
             aria-label="Diminuir zoom"
             title="Diminuir zoom"
-            className="p-1.5 rounded text-slate-300 hover:bg-[#1E3A5F] hover:text-white transition-colors disabled:opacity-40 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+            className="p-1.5 rounded text-slate-300 hover:bg-[#1E3A5F] hover:text-white transition-colors disabled:opacity-40 disabled:pointer-events-none focus-visible:ring-2 focus-visible:ring-blue-400"
           >
             <Minus className="w-4 h-4" />
           </button>
