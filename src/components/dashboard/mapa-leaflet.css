@@ -1,0 +1,53 @@
+/* Ajustes do Leaflet para o tema escuro do painel "Mapa em Tempo Real" */
+
+.leaflet-container {
+  background: #081120;
+  font-family: inherit;
+}
+
+.leaflet-container a {
+  color: #60a5fa;
+}
+
+.marcador-mapa {
+  background: transparent;
+  border: 0;
+}
+
+.tooltip-mapa.leaflet-tooltip {
+  background: #0a1628;
+  border: 1px solid #1e3a5f;
+  border-radius: 8px;
+  box-shadow: 0 10px 25px rgba(0, 0, 0, 0.5);
+  color: #ffffff;
+  padding: 10px;
+  width: 240px;
+  white-space: normal;
+  font-size: 12px;
+}
+
+.tooltip-mapa.leaflet-tooltip::before {
+  display: none;
+}
+
+.rotulo-municipio.leaflet-tooltip {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  color: #94a3b8;
+  font-size: 10px;
+  font-weight: 500;
+  padding: 0;
+  text-shadow:
+    0 0 3px #081120,
+    0 0 3px #081120;
+  white-space: nowrap;
+}
+
+.rotulo-municipio.leaflet-tooltip::before {
+  display: none;
+}
+
+.mapa-zoom-baixo .rotulo-municipio {
+  display: none;
+}
