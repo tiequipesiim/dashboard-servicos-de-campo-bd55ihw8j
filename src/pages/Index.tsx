@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { FieldServiceDataService } from '@/services/fieldServiceData'
 import { Tecnico, OrdemServico, CategoriaCapacidade, ChamadoAberto } from '@/types/fieldService'
 import { QuadroDespacho } from '@/components/dashboard/QuadroDespacho'
@@ -39,10 +39,21 @@ const Index: React.FC = () => {
   }, [dataSelecionada, config.intervaloSegundos])
 
   // Exibe os registros reais assim que o sync/webhook grava no banco:
-  // qualquer mudança em ordens_servico/tecnicos recarrega o painel na hora.
+  // mudanças em ordens_servico/tecnicos recarregam o painel, com debounce de 500ms
+  // após a última mudança, para que uma rajada de eventos gere uma única recarga.
+  const temporizadorRecargaRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const aoMudarBanco = useCallback(() => {
-    carregarDados()
+    if (temporizadorRecargaRef.current) clearTimeout(temporizadorRecargaRef.current)
+    temporizadorRecargaRef.current = setTimeout(() => {
+      temporizadorRecargaRef.current = null
+      carregarDados()
+    }, 500)
   }, [dataSelecionada])
+  useEffect(() => {
+    return () => {
+      if (temporizadorRecargaRef.current) clearTimeout(temporizadorRecargaRef.current)
+    }
+  }, [])
   useRealtime('ordens_servico', aoMudarBanco)
   useRealtime('tecnicos', aoMudarBanco)
 
