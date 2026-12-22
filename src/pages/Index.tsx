@@ -69,26 +69,26 @@ const Index: React.FC = () => {
   return (
     // Modo TV (lg+): altura exata do restante da viewport (100vh - cabeçalho 56px), sem rolagem
     <div className="flex-1 p-3 md:p-4 max-w-[1920px] mx-auto w-full flex flex-col lg:min-h-0 lg:overflow-hidden">
-      {/* Grade de 3 Colunas no modo TV: 40% / 33% / 27%, Mobile Empilhado */}
-      <div className="grid grid-cols-1 lg:grid-cols-[40fr_33fr_27fr] gap-3 lg:gap-4 flex-1 lg:min-h-0 items-stretch">
+      {/* Faixa superior (100% da largura): Capacidade da Equipe à esquerda, Donut + métricas à direita; quebra linha em telas estreitas */}
+      <div className="shrink-0 flex flex-wrap items-stretch gap-3 lg:gap-4 mb-3 lg:mb-4">
+        <div className="flex-[1_1_480px] min-w-0">
+          <CapacidadeEquipe capacidades={capacidades} />
+        </div>
+        <div className="w-full md:w-auto md:shrink-0 md:min-w-[320px]">
+          <CapacidadeDonut tecnicos={tecnicos} />
+        </div>
+      </div>
+
+      {/* Grade no modo TV: Quadro de Despacho (40%) + Mapa em Tempo Real (restante), Mobile Empilhado */}
+      <div className="grid grid-cols-1 lg:grid-cols-[40fr_60fr] gap-3 lg:gap-4 flex-1 lg:min-h-0 items-stretch">
         {/* Coluna 1 (Esquerda ~40%): Quadro de Despacho */}
         <section className="h-[620px] lg:h-full lg:min-h-0">
           <QuadroDespacho tecnicos={tecnicos} ordensServico={ordensServico} />
         </section>
 
-        {/* Coluna 2 (Centro ~33%): Mapa em Tempo Real, altura total da coluna */}
+        {/* Coluna 2 (Direita): Mapa em Tempo Real, altura total restante */}
         <section className="h-[500px] lg:h-full lg:min-h-0">
           <MapaTempoReal tecnicos={tecnicos} chamadosAbertos={chamadosAbertos} />
-        </section>
-
-        {/* Coluna 3 (Direita ~27%): Capacidade em cima + Donut abaixo, juntos na altura da tela */}
-        <section className="h-[500px] lg:h-full lg:min-h-0 flex flex-col gap-3 lg:gap-4">
-          <div className="flex-1 min-h-[260px] lg:min-h-0">
-            <CapacidadeEquipe capacidades={capacidades} />
-          </div>
-          <div className="shrink-0">
-            <CapacidadeDonut tecnicos={tecnicos} />
-          </div>
         </section>
       </div>
     </div>
