@@ -131,15 +131,10 @@ export const CapacidadeEquipe: React.FC<CapacidadeEquipeProps> = ({ capacidades 
 
       {/* Conteúdo Principal: barras por categoria */}
       <div className="p-4 space-y-3 flex-1 flex flex-col min-h-0">
-        <div className="flex items-center justify-between text-xs text-slate-400 font-medium">
-          <span>Categoria de Serviço</span>
-          <span>Alocação / Meta</span>
-        </div>
-
-        <div className="space-y-3 flex-1 min-h-0">
+        <div className="grid grid-cols-4 gap-3 flex-1 min-h-0 content-center">
           {capacidades.map((cat) => (
-            <div key={cat.nome} className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs gap-2">
+            <div key={cat.nome} className="space-y-1.5 min-w-0">
+              <div className="flex flex-col items-start text-xs gap-0.5">
                 <span className="font-medium text-slate-200 flex items-center gap-1.5 min-w-0">
                   <span
                     className="w-2 h-2 rounded-full shrink-0"
