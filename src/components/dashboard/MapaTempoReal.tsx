@@ -13,7 +13,8 @@ interface MapaTempoRealProps {
 // MapaCamada.tsx).
 const ZOOM_MINIMO = 4
 const ZOOM_MAXIMO = 18
-const ZOOM_INICIAL = 11
+// Zoom inicial do enquadramento em São José do Rio Preto (ver MapaCamada.tsx).
+const ZOOM_INICIAL = 15
 
 export const MapaTempoReal: React.FC<MapaTempoRealProps> = ({ tecnicos, chamadosAbertos }) => {
   const [zoomLevel, setZoomLevel] = useState(ZOOM_INICIAL)

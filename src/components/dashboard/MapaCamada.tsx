@@ -24,10 +24,11 @@ const TILE_ATRIBUICAO =
 // Zoom a partir do qual a classe de "zoom baixo" some (era o gatilho dos rótulos).
 const ZOOM_ROTULOS = 9
 
-// Enquadramento inicial FORÇADO no centro de SP: ignore qualquer fitBounds
-// automático (pedido do usuário: manter [-23.5505, -46.6333] zoom 11).
-const CENTRO_SP: L.LatLngExpression = [-23.5505, -46.6333]
-const ZOOM_INICIAL = 11
+// Enquadramento inicial: R. São Carlos, 272 – Jardim Europa, São José do Rio Preto/SP
+// (coordenadas confirmadas por geocodificação Nominatim/OSM). Ao carregar, o mapa abre
+// aqui em zoom 15 e o usuário pode arrastar/dar zoom livremente depois.
+const CENTRO_INICIAL: L.LatLngExpression = [-20.8226904, -49.383173]
+const ZOOM_INICIAL = 15
 // Zoom mínimo 4: permite afastar até ver o Brasil inteiro no rodapé de zoom
 // (deve casar com ZOOM_MINIMO de MapaTempoReal.tsx).
 const ZOOM_MINIMO = 4
@@ -219,7 +220,7 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
     if (!el) return
 
     const mapa = L.map(el, {
-      center: CENTRO_SP,
+      center: CENTRO_INICIAL,
       zoom: ZOOM_INICIAL,
       minZoom: ZOOM_MINIMO,
       maxZoom: ZOOM_MAXIMO,
@@ -309,7 +310,7 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
     // Enquadra o centro de SP uma única vez após o primeiro layout estável.
     const rafEnquadramento = requestAnimationFrame(() => {
       mapa.invalidateSize()
-      mapa.setView(CENTRO_SP, ZOOM_INICIAL, { animate: false })
+      mapa.setView(CENTRO_INICIAL, ZOOM_INICIAL, { animate: false })
     })
 
     return () => {
