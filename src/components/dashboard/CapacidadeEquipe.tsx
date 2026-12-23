@@ -22,7 +22,7 @@ export const CapacidadeDonut: React.FC<{ tecnicos: Tecnico[] }> = ({ tecnicos })
   const strokeDashoffset = circumference - (percentualGeral / 100) * circumference
 
   return (
-    <div className="bg-[#0E1F38] rounded-xl border border-[#1E3A5F] shadow-lg overflow-hidden p-3.5">
+    <div className="bg-[#0E1F38] rounded-xl border border-[#1E3A5F] shadow-lg overflow-hidden p-3">
       <div className="flex items-center justify-between gap-4">
         {/* Gráfico de Rosca SVG */}
         <div className="relative w-20 h-20 shrink-0 flex items-center justify-center">
@@ -109,7 +109,7 @@ export const CapacidadeEquipe: React.FC<CapacidadeEquipeProps> = ({ capacidades 
   return (
     <div className="bg-[#0E1F38] rounded-xl border border-[#1E3A5F] flex flex-col h-full shadow-lg overflow-hidden min-h-0">
       {/* Cabeçalho do Card */}
-      <div className="p-4 border-b border-[#1E3A5F] flex items-center justify-between gap-2">
+      <div className="px-4 py-3 border-b border-[#1E3A5F] flex items-center justify-between gap-2">
         <div className="flex items-center gap-3 min-w-0">
           <div className="w-9 h-9 rounded-lg bg-blue-600/20 border border-blue-500/30 flex items-center justify-center text-blue-400 shrink-0">
             <Activity className="w-5 h-5 text-blue-400" />
@@ -130,8 +130,8 @@ export const CapacidadeEquipe: React.FC<CapacidadeEquipeProps> = ({ capacidades 
       </div>
 
       {/* Conteúdo Principal: barras por categoria */}
-      <div className="p-4 space-y-3 flex-1 flex flex-col min-h-0">
-        <div className="grid grid-cols-4 gap-3 flex-1 min-h-0 content-center">
+      <div className="px-4 py-3 space-y-3 flex-1 flex flex-col min-h-0">
+        <div className="grid grid-cols-2 gap-x-4 gap-y-2.5 flex-1 min-h-0 content-center">
           {capacidades.map((cat) => (
             <div key={cat.nome} className="space-y-1.5 min-w-0">
               <div className="flex flex-col items-start text-xs gap-0.5">

@@ -70,17 +70,17 @@ const Index: React.FC = () => {
     // Modo lado a lado (md+): altura exata do restante da viewport (100vh - cabeçalho 56px), sem rolagem
     <div className="flex-1 p-3 md:p-4 max-w-[1920px] mx-auto w-full flex flex-col md:min-h-0 md:overflow-hidden">
       {/* Grade lado a lado (md+): Quadro de Despacho (40%) + coluna direita (60%), Mobile Empilhado */}
-      <div className="grid grid-cols-1 md:grid-cols-[40fr_60fr] gap-3 md:gap-4 flex-1 md:min-h-0 items-stretch">
-        {/* Coluna 1 (Esquerda ~40%): Quadro de Despacho, altura total */}
+      <div className="grid grid-cols-1 md:grid-cols-[35fr_65fr] gap-3 md:gap-4 flex-1 md:min-h-0 items-stretch">
+        {/* Coluna 1 (Esquerda ~35%): Quadro de Despacho, altura total */}
         <section className="h-[620px] md:h-full md:min-h-0">
           <QuadroDespacho tecnicos={tecnicos} ordensServico={ordensServico} />
         </section>
 
-        {/* Coluna 2 (Direita ~60%): faixa de capacidade em cima, Mapa em Tempo Real ocupando o restante */}
+        {/* Coluna 2 (Direita ~65%): faixa de capacidade em cima, Mapa em Tempo Real ocupando o restante */}
         <div className="flex flex-col gap-3 md:gap-4 min-w-0 md:min-h-0">
-          {/* Faixa compacta: Capacidade da Equipe à esquerda, Donut + métricas à direita; quebra linha em telas estreitas */}
-          <div className="shrink-0 flex flex-wrap items-stretch gap-3 md:gap-4">
-            <div className="flex-[1_1_480px] min-w-0">
+          {/* Faixa compacta: Capacidade da Equipe à esquerda, Donut + métricas à direita; uma linha no md+, quebra só em telas estreitas */}
+          <div className="shrink-0 flex flex-wrap md:flex-nowrap items-stretch gap-3 md:gap-3">
+            <div className="flex-[1_1_480px] md:flex-1 min-w-0">
               <CapacidadeEquipe capacidades={capacidades} />
             </div>
             <div className="w-full md:w-auto md:shrink-0 md:min-w-[320px]">

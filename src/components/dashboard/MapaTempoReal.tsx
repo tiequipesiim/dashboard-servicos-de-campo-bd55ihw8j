@@ -38,7 +38,7 @@ export const MapaTempoReal: React.FC<MapaTempoRealProps> = ({ tecnicos, chamados
   return (
     <div className="bg-[#0E1F38] rounded-xl border border-[#1E3A5F] flex flex-col h-full shadow-lg overflow-hidden relative">
       {/* Cabeçalho do Card */}
-      <div className="p-4 border-b border-[#1E3A5F] flex items-center justify-between z-10 bg-[#0E1F38]">
+      <div className="px-4 py-3 border-b border-[#1E3A5F] flex items-center justify-between z-10 bg-[#0E1F38]">
         <div className="flex items-center gap-3">
           <div className="w-10 h-10 rounded-lg bg-blue-600/20 border border-blue-500/30 flex items-center justify-center text-blue-400">
             <Navigation className="w-5 h-5 text-blue-400" />
@@ -71,7 +71,7 @@ export const MapaTempoReal: React.FC<MapaTempoRealProps> = ({ tecnicos, chamados
       </div>
 
       {/* Área do Mapa Real (Leaflet, tema escuro) */}
-      <div className="flex-1 relative w-full h-[400px] md:h-full bg-[#0E1F38] overflow-hidden">
+      <div className="flex-1 min-h-0 relative w-full h-[400px] md:h-full bg-[#0E1F38] overflow-hidden">
         <MapaCamada
           tecnicos={tecnicos}
           chamadosAbertos={chamadosAbertos}
