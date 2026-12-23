@@ -14,7 +14,7 @@ interface MapaTempoRealProps {
 const ZOOM_MINIMO = 4
 const ZOOM_MAXIMO = 18
 // Zoom inicial do enquadramento em São José do Rio Preto (ver MapaCamada.tsx).
-const ZOOM_INICIAL = 15
+const ZOOM_INICIAL = 12
 
 export const MapaTempoReal: React.FC<MapaTempoRealProps> = ({ tecnicos, chamadosAbertos }) => {
   const [zoomLevel, setZoomLevel] = useState(ZOOM_INICIAL)
@@ -99,6 +99,12 @@ export const MapaTempoReal: React.FC<MapaTempoRealProps> = ({ tecnicos, chamados
               !
             </span>
             <span className="text-slate-300 font-medium">Chamado aberto</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="w-3 h-3 rounded bg-emerald-600 ring-2 ring-emerald-400/40 flex items-center justify-center text-[8px] leading-none">
+              🏢
+            </span>
+            <span className="text-slate-300 font-medium">Sede da empresa</span>
           </div>
           {mostrarForaRmsp && (
             <div className="flex items-center gap-2">

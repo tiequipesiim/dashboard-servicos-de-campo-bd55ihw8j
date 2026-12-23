@@ -24,11 +24,21 @@ const TILE_ATRIBUICAO =
 // Zoom a partir do qual a classe de "zoom baixo" some (era o gatilho dos rótulos).
 const ZOOM_ROTULOS = 9
 
-// Enquadramento inicial: R. São Carlos, 272 – Jardim Europa, São José do Rio Preto/SP
-// (coordenadas confirmadas por geocodificação Nominatim/OSM). Ao carregar, o mapa abre
-// aqui em zoom 15 e o usuário pode arrastar/dar zoom livremente depois.
-const CENTRO_INICIAL: L.LatLngExpression = [-20.8226904, -49.383173]
-const ZOOM_INICIAL = 15
+// Enquadramento inicial: centro geográfico da cidade de São José do Rio Preto/SP
+// (confirmado via Nominatim/OSM), em zoom 12 para enquadrar a área urbana inteira
+// (bounding box da cidade: lat −20.932 a −20.635, lng −49.464 a −49.256). Depois o
+// usuário pode arrastar/dar zoom livremente — nada recentraliza após a montagem.
+const CENTRO_INICIAL: L.LatLngExpression = [-20.8125851, -49.3804212]
+const ZOOM_INICIAL = 12
+
+// Sede da empresa (fixa, sempre visível): R. São Carlos, 272 – Jardim Europa,
+// São José do Rio Preto/SP, 15014-480 (mesmas coordenadas exatas usadas como
+// centro até a v0.0.24, confirmadas por geocodificação Nominatim/OSM).
+const SEDE = {
+  nome: 'Sede da empresa',
+  endereco: 'R. São Carlos, 272 – Jardim Europa, São José do Rio Preto – SP, 15014-480',
+  latlng: [-20.8226904, -49.383173] as L.LatLngExpression,
+}
 // Zoom mínimo 4: permite afastar até ver o Brasil inteiro no rodapé de zoom
 // (deve casar com ZOOM_MINIMO de MapaTempoReal.tsx).
 const ZOOM_MINIMO = 4
@@ -161,6 +171,16 @@ const htmlTecnico = (t: Tecnico) => `
     <span class="text-emerald-400 font-semibold">${t.horasAlocadas}h alocadas</span>
   </div>`
 
+const iconeSede = () =>
+  L.divIcon({
+    className: 'marcador-mapa',
+    iconSize: [36, 36],
+    iconAnchor: [18, 18],
+    html: `<div class="relative flex items-center justify-center w-9 h-9">
+      <div class="relative w-8 h-8 rounded-lg bg-emerald-600 border-2 border-white shadow-lg flex items-center justify-center text-base leading-none">🏢</div>
+    </div>`,
+  })
+
 const htmlChamado = (c: ChamadoAberto) => `
   <p class="font-bold text-amber-400">${escaparHtml(c.codigo)} - ${escaparHtml(c.titulo)}</p>
   <p class="text-slate-300 font-medium text-[11px]">${escaparHtml(c.cliente)}</p>
@@ -254,6 +274,20 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
 
     camadaDadosRef.current = L.layerGroup().addTo(mapa)
     mapaRef.current = mapa
+
+    // Sede da empresa: marcador fixo e permanente, fora da camada de dados —
+    // nunca é afetado pelo filtro RMSP, pelos filtros de técnicos/chamados nem
+    // pelas rotas. Tooltip ao passar o mouse + popup ao clicar.
+    L.marker(SEDE.latlng, { icon: iconeSede(), zIndexOffset: 500, keyboard: true })
+      .bindTooltip(
+        `<p class="font-bold text-emerald-400">${escaparHtml(SEDE.nome)}</p><p class="text-slate-400 text-[11px]">${escaparHtml(SEDE.endereco)}</p>`,
+        { direction: 'top', offset: [0, -18], className: 'tooltip-mapa' },
+      )
+      .bindPopup(
+        `<p class="font-bold text-emerald-400">${escaparHtml(SEDE.nome)}</p><p class="text-slate-300 text-[11px]">${escaparHtml(SEDE.endereco)}</p>`,
+        { className: 'tooltip-mapa', closeButton: true },
+      )
+      .addTo(mapa)
 
     if (MALHA_ATIVA) {
       // Pane dedicado à malha municipal: acima dos tiles (zIndex 200) e abaixo
