@@ -20,6 +20,9 @@
 // Compatibilidade: o que a tela chama de "Segredo" pode vir como
 // "usuario:senha" (ou só usuário) — lido como par Basic.
 //
+// O corpo bruto é lido com toString(e.request.body) — o corpo chega como
+// reader (Go) e String(reader) direta produzia "[object Object]", o que
+// quebrava o JSON.parse e a extração do ID ("sem ID no payload").
 // NUNCA usar sleep: validar, salvar/logar e responder 200 imediatamente.
 // Payload bruto é limitado e rotacionado em webhook_logs.
 //
@@ -30,7 +33,21 @@
 
 routerAdd('POST', '/backend/v1/webhook/fieldcontrol', (e) => {
   const APP = e.app
-  const BRUTO = String(e.request.body || '')
+  let BRUTO = ''
+  try {
+    BRUTO = String(toString(e.request.body) || '')
+  } catch (_) {
+    BRUTO = ''
+  }
+  if (String(BRUTO).trim() === '' || String(BRUTO).indexOf('[object ') === 0) {
+    // Fallback: corpo já interpretado pelo requestInfo (uso interno do roteador).
+    try {
+      const info = e.requestInfo()
+      if (info && info.body && typeof info.body === 'object') {
+        if (Object.keys(info.body).length > 0) BRUTO = JSON.stringify(info.body)
+      }
+    } catch (_) {}
+  }
 
   // ---------- 1. Autenticação Basic opcional ----------
   let usuario = ''
