@@ -283,6 +283,42 @@ cronAdd('fc_sync_completo', '*/10 * * * *', () => {
     }
   }
 
+  // Mesmo mapeador do webhook: grava o status canônico do painel (agendada/
+  // em_andamento/concluida/cancelada) para o sync não sobrescrever o que o
+  // webhook mapeou com o status cru do FC.
+  const mapearStatusFc = (bruto) => {
+    const s = String(bruto === undefined || bruto === null ? '' : bruto)
+      .trim()
+      .toLowerCase()
+    if (s === '') return ''
+    if (
+      s.indexOf('progress') >= 0 ||
+      s === 'started' ||
+      s === 'start' ||
+      s.indexOf('andamento') >= 0 ||
+      s === 'running'
+    )
+      return 'em_andamento'
+    if (
+      s === 'done' ||
+      s === 'completed' ||
+      s === 'complete' ||
+      s.indexOf('conclu') >= 0 ||
+      s === 'finished'
+    )
+      return 'concluida'
+    if (s.indexOf('cancel') >= 0) return 'cancelada'
+    if (
+      s === 'scheduled' ||
+      s === 'agendada' ||
+      s === 'agendado' ||
+      s === 'pending' ||
+      s === 'pendente'
+    )
+      return 'agendada'
+    return s.slice(0, 40)
+  }
+
   const gravarLog = (endpoint, statusHttp, bruto, gravados, erroMsg, amostra) => {
     try {
       const col = APP.findCollectionByNameOrId('sync_logs')
@@ -464,7 +500,7 @@ cronAdd('fc_sync_completo', '*/10 * * * *', () => {
           'categoria',
           String(item.service && item.service.name ? item.service.name : '').slice(0, 80),
         )
-        alvo.set('status', String(item.status === undefined ? '' : item.status).slice(0, 40))
+        alvo.set('status', mapearStatusFc(item.status).slice(0, 40))
         const end = item.address === undefined ? null : item.address
         if (end && typeof end === 'object') {
           const partes = [
@@ -621,7 +657,7 @@ cronAdd('fc_sync_completo', '*/10 * * * *', () => {
       }
       if (!ordem) continue
       try {
-        const statusAtividade = String(task.status === undefined ? '' : task.status)
+        const statusAtividade = mapearStatusFc(task.status)
         if (statusAtividade) ordem.set('status', statusAtividade.slice(0, 40))
         const sched =
           task.scheduling && typeof task.scheduling === 'object' ? task.scheduling : null
