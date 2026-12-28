@@ -281,6 +281,13 @@ routerAdd('POST', '/backend/v1/webhook/fieldcontrol', (e) => {
       corpo.order.id === undefined || corpo.order.id === null ? '' : corpo.order.id,
     )
     tipoRecurso = 'order'
+  } else if (ehTask) {
+    // task-* com a task NO TOPO do corpo (formato real do FC): o candidato
+    // corpo.order acima é só a REFERÊNCIA {id} da ordem — o recurso correto
+    // é o próprio corpo (status/scheduling/duration/coords/order.id da task).
+    recurso = corpo
+    idExterno = String(corpo.id === undefined || corpo.id === null ? '' : corpo.id)
+    tipoRecurso = 'task'
   }
 
   // Mapeia o status textual do Field Control para os valores canônicos do
