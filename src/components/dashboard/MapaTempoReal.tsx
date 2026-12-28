@@ -3,6 +3,7 @@ import type { Map as LeafletMap } from 'leaflet'
 import { Navigation, Plus, Minus, Layers } from 'lucide-react'
 import { Tecnico, ChamadoAberto } from '@/types/fieldService'
 import { MapaCamada, classificarPontos } from '@/components/dashboard/MapaCamada'
+import logoSiim from '@/assets/equipe-sim-icone-original-sem-fundo-7d71e.png'
 
 interface MapaTempoRealProps {
   tecnicos: Tecnico[]
@@ -101,8 +102,8 @@ export const MapaTempoReal: React.FC<MapaTempoRealProps> = ({ tecnicos, chamados
             <span className="text-slate-300 font-medium">Chamado aberto</span>
           </div>
           <div className="flex items-center gap-2">
-            <span className="w-3 h-3 rounded bg-emerald-600 ring-2 ring-emerald-400/40 flex items-center justify-center text-[8px] leading-none">
-              🏢
+            <span className="w-3 h-3 rounded bg-slate-900 ring-2 ring-emerald-400/40 flex items-center justify-center">
+              <img src={logoSiim} alt="" className="h-2.5 w-2.5 object-contain" draggable="false" />
             </span>
             <span className="text-slate-300 font-medium">Sede da empresa</span>
           </div>

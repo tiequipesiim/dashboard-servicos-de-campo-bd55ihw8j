@@ -2,6 +2,7 @@ import React, { useEffect, useRef } from 'react'
 import L, { type Map as LeafletMap, type LayerGroup } from 'leaflet'
 import { Tecnico, ChamadoAberto } from '@/types/fieldService'
 import { MALHA_RMSP, type MunicipioMalha } from '@/components/dashboard/malhaRmsp'
+import logoSiim from '@/assets/equipe-sim-icone-original-sem-fundo-7d71e.png'
 import 'leaflet/dist/leaflet.css'
 import './mapa-leaflet.css'
 
@@ -177,7 +178,9 @@ const iconeSede = () =>
     iconSize: [36, 36],
     iconAnchor: [18, 18],
     html: `<div class="relative flex items-center justify-center w-9 h-9">
-      <div class="relative w-8 h-8 rounded-lg bg-emerald-600 border-2 border-white shadow-lg flex items-center justify-center text-base leading-none">🏢</div>
+      <div class="relative w-8 h-8 rounded-lg bg-slate-900 border-2 border-white shadow-lg flex items-center justify-center p-0.5">
+        <img src="${logoSiim}" alt="" class="h-5 w-5 object-contain" draggable="false" />
+      </div>
     </div>`,
   })
 
