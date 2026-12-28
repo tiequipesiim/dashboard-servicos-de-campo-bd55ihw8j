@@ -93,7 +93,7 @@ export class FieldServiceDataService {
   // backend), com fallback mock. Sem filtro de data no lado do Field Control:
   // a filtragem por dia acontece aqui, na consulta do painel.
   static async getDadosPainel(data: Date = new Date()): Promise<DadosPainel> {
-    const dia = data.toISOString().slice(0, 10)
+    const dia = diaLocalDe(data)
     const metasMap = await this.metasPorCategoria()
 
     try {
@@ -153,24 +153,41 @@ export class FieldServiceDataService {
     colecao: string,
     filtro: string,
     mapa: (raw: Record<string, unknown>) => T | null,
+    ordenacao: string = '-created',
+    maxPaginas: number = 5,
   ): Promise<T[]> {
-    const params = new URLSearchParams({ filter: filtro, perPage: '200' })
-    const res = await fetch(
-      `${pb.buildURL('').replace(/\/$/, '')}/api/collections/${colecao}/records?${params}`,
-    )
-    if (!res.ok) throw new Error(`status ${res.status}`)
-    const payload = (await res.json()) as { items?: Array<Record<string, unknown>> }
+    // Pagina a consulta (200 por página, até 1000 registros): com a base crescendo
+    // a primeira página parava de conter as OS do dia e elas sumiam do painel.
+    const porPagina = 200
     const saida: T[] = []
-    for (const item of payload.items ?? []) {
-      const mapeado = mapa(item)
-      if (mapeado) saida.push(mapeado)
+    for (let pagina = 1; pagina <= maxPaginas; pagina++) {
+      const params = new URLSearchParams({
+        filter: filtro,
+        perPage: String(porPagina),
+        page: String(pagina),
+        sort: ordenacao,
+      })
+      const res = await fetch(
+        `${pb.buildURL('').replace(/\/$/, '')}/api/collections/${colecao}/records?${params}`,
+      )
+      if (!res.ok) throw new Error(`status ${res.status}`)
+      const payload = (await res.json()) as {
+        items?: Array<Record<string, unknown>>
+        totalPages?: number
+      }
+      for (const item of payload.items ?? []) {
+        const mapeado = mapa(item)
+        if (mapeado) saida.push(mapeado)
+      }
+      if (pagina >= (payload.totalPages ?? 1)) break
     }
     return saida
   }
 
-  // Técnicos do banco local; carga horária derivada das ordens do dia.
+  // Técnicos do banco local; carga horária derivada das ordens do dia e
+  // posição GPS real da última leitura de tracking (coleção posicoes_tecnicos).
   static async getTecnicos(dia: string = ''): Promise<Tecnico[]> {
-    const [tecnicos, ordens] = await Promise.all([
+    const [tecnicos, ordens, ultimaPosicao] = await Promise.all([
       this.listarColecao('tecnicos', 'ativo = true', (raw) => ({
         id: String(raw.id ?? ''),
         id_externo: String(raw.id_externo ?? ''),
@@ -180,6 +197,7 @@ export class FieldServiceDataService {
         ativo: raw.ativo !== false,
       })),
       this.getOrdensServico(dia),
+      this.ultimaPosicaoPorTecnico(),
     ])
     const horasPorTecnico = new Map<string, { alocadas: number; chamados: number }>()
     for (const o of ordens) {
@@ -190,6 +208,7 @@ export class FieldServiceDataService {
     }
     return tecnicos.map((t) => {
       const uso = horasPorTecnico.get(t.id) ?? { alocadas: 0, chamados: 0 }
+      const pos = ultimaPosicao.get(t.id)
       return {
         ...t,
         status: (uso.alocadas > 0 ? 'em_campo' : 'ocioso') as Tecnico['status'],
@@ -197,10 +216,53 @@ export class FieldServiceDataService {
         horasTotais: 8,
         telefone: '',
         veiculo: '—',
-        localizacaoAtual: { lat: 0, lng: 0, descricao: '—' },
+        localizacaoAtual: {
+          lat: pos?.lat ?? 0,
+          lng: pos?.lng ?? 0,
+          descricao: pos?.quando ?? '—',
+        },
         chamadosAtribuidos: uso.chamados,
       }
     })
+  }
+
+  // Última leitura de tracking por técnico (origem cron_tracking/api_rest).
+  // Ordenado por timestamp_leitura desc no servidor; o primeiro registro de
+  // cada técnico é a posição mais recente. Sem isso, localizacaoAtual ficava
+  // em (0,0) e NENHUM técnico aparecia no mapa do painel.
+  private static async ultimaPosicaoPorTecnico(): Promise<
+    Map<string, { lat: number; lng: number; quando: string }>
+  > {
+    const saida = new Map<string, { lat: number; lng: number; quando: string }>()
+    try {
+      // Ordena por timestamp_leitura desc: assim o primeiro registro de cada
+      // técnico no mapa é a leitura MAIS RECENTE.
+      await this.listarColecao<null>(
+        'posicoes_tecnicos',
+        '',
+        (raw) => {
+          const id = String(raw.tecnico ?? '')
+          if (id && !saida.has(id)) {
+            saida.set(id, {
+              lat: Number(raw.latitude ?? 0) || 0,
+              lng: Number(raw.longitude ?? 0) || 0,
+              quando: String(raw.timestamp_leitura ?? '')
+                .slice(0, 16)
+                .replace('T', ' '),
+            })
+          }
+          return null
+        },
+        '-timestamp_leitura',
+        // Só a 1ª página (as leituras mais recentes): 5 técnicos × 2 origens geram
+        // ~10 leituras/min e paginar 1000 registros a cada carga do painel é custo
+        // desnecessário — a ordenação desc garante que a página 1 tem o último fix.
+        1,
+      )
+    } catch {
+      // Sem posições: mapa segue mostrando só os chamados (comportamento anterior).
+    }
+    return saida
   }
 
   // Ordens de serviço do banco local, filtradas pelo dia na consulta do painel.
@@ -241,9 +303,19 @@ export class FieldServiceDataService {
   // Chamados abertos: ordens com status inicial (não iniciadas/concluídas).
   static async getChamadosAbertos(): Promise<ChamadoAberto[]> {
     return this.listarColecao('ordens_servico', '', (raw) => {
-      const status = String(raw.status ?? '').toLowerCase()
-      const aberto = status === '' || status.includes('pending') || status.includes('aberto')
-      if (!aberto) return null
+      // Aberto = ainda não concluída nem cancelada. O sync/webhook grava os
+      // status canônicos do painel ("agendada", "em_andamento"), que também
+      // são chamados em aberto — antes só "pending"/"aberto" passavam e
+      // nenhum ponto chegava ao mapa.
+      const status = String(raw.status ?? '')
+        .trim()
+        .toLowerCase()
+      const fechado =
+        status.includes('conclu') ||
+        status.includes('complet') ||
+        status.includes('done') ||
+        status.includes('cancel')
+      if (fechado) return null
       const criadoEm = String(raw.created ?? '')
       return {
         id: String(raw.id ?? ''),
@@ -338,6 +410,15 @@ interface DadosPainel {
 }
 
 // ---------- Helpers de mapeamento (fora da classe) ----------
+
+// Dia civil SELECIONADO no fuso do navegador (UTC−3): usar toISOString() aqui
+// recuava/avançava um dia perto da meia-noite e as OS do dia sumiam dos filtros.
+// As datas das OS são comparadas como string "YYYY-MM-DD" (sem hora), então
+// "2026-12-28 00:00:00.000Z" (meia-noite UTC) conta como dia 28 — sem recuo.
+function diaLocalDe(data: Date): string {
+  const local = new Date(data.getTime() - data.getTimezoneOffset() * 60_000)
+  return local.toISOString().slice(0, 10)
+}
 
 function iniciaisDe(nome: string): string {
   return nome
