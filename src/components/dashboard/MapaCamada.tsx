@@ -51,26 +51,15 @@ const ZOOM_MAXIMO = 18
 // true para religar a malha local embutida em malhaRmsp.ts.
 const MALHA_ATIVA = false
 
-// Caixa razoável ao redor da Grande SP. Registros fora dela não são descartados
-// em silêncio: são CLASSIFICADOS (ver EstadoPonto) e os de coordenada válida
-// podem ser exibidos via toggle "Mostrar pontos fora da RMSP".
-const CAIXA_RMSP = { latMin: -24.1, latMax: -23.2, lngMin: -47.0, lngMax: -45.9 }
-const dentroDaRmsp = (lat: number, lng: number) =>
-  lat >= CAIXA_RMSP.latMin &&
-  lat <= CAIXA_RMSP.latMax &&
-  lng >= CAIXA_RMSP.lngMin &&
-  lng <= CAIXA_RMSP.lngMax
-
 const temCoord = (lat: number, lng: number) => Number.isFinite(lat) && Number.isFinite(lng)
 
-// Estado de cada registro no mapa: "dentro" (na caixa RMSP), "fora" (coordenada
-// válida, mas fora da caixa — exibível ao ligar o toggle) ou "semGps" (0,0,
-// ausente ou implausível — nunca exibido, apenas contado no aviso).
-export type EstadoPonto = 'dentro' | 'fora' | 'semGps'
+// Estado de cada registro no mapa: "valido" (coordenada plausível — exibido como
+// ponto normal, em qualquer lugar do país) ou "semGps" (0,0, ausente ou
+// implausível — nunca exibido, apenas contado no aviso).
+export type EstadoPonto = 'valido' | 'semGps'
 
 export interface ContagensPontos {
-  dentro: number
-  fora: number
+  valido: number
   semGps: number
 }
 
@@ -85,7 +74,7 @@ const estadoDe = (lat: number, lng: number): EstadoPonto => {
   // (0,0) do banco = técnico ainda sem tracking; descarta também lixo fora dos
   // limites geográficos plausíveis da Terra.
   if ((lat === 0 && lng === 0) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return 'semGps'
-  return dentroDaRmsp(lat, lng) ? 'dentro' : 'fora'
+  return 'valido'
 }
 
 // Classifica técnicos e chamados uma única vez; usado tanto para desenhar o
@@ -96,7 +85,7 @@ export const classificarPontos = (
 ): ClassificacaoPontos => {
   const tecnicosClass: Record<string, EstadoPonto> = {}
   const chamadosClass: Record<string, EstadoPonto> = {}
-  const contagens: ContagensPontos = { dentro: 0, fora: 0, semGps: 0 }
+  const contagens: ContagensPontos = { valido: 0, semGps: 0 }
   tecnicos.forEach((t) => {
     const estado = estadoDe(t.localizacaoAtual.lat, t.localizacaoAtual.lng)
     tecnicosClass[t.id] = estado
@@ -114,11 +103,9 @@ interface MapaCamadaProps {
   tecnicos: Tecnico[]
   chamadosAbertos: ChamadoAberto[]
   filtroRotas: boolean
-  /** Exibe também pontos com coordenada válida FORA da caixa RMSP. */
-  mostrarForaRmsp: boolean
   mapaRef: React.RefObject<LeafletMap | null>
   onZoom: (zoom: number) => void
-  /** Recebe as contagens chegada/dentro/fora/semGps para o aviso do painel. */
+  /** Recebe as contagens válidas/semGps para o aviso do painel. */
   onContagens?: (contagens: ContagensPontos, total: number) => void
 }
 
@@ -142,24 +129,14 @@ const iconeTecnico = (iniciais: string) =>
     </div>`,
   })
 
-const iconeTecnicoFora = (iniciais: string) =>
-  L.divIcon({
-    className: 'marcador-mapa',
-    iconSize: [28, 28],
-    iconAnchor: [14, 14],
-    html: `<div class="relative flex items-center justify-center w-7 h-7">
-      <div class="relative w-6 h-6 rounded-full bg-violet-600 border-2 border-white shadow-lg flex items-center justify-center text-[9px] font-bold text-white">${escaparHtml(iniciais)}</div>
-    </div>`,
-  })
-
-const iconeChamado = (fora = false) =>
+const iconeChamado = () =>
   L.divIcon({
     className: 'marcador-mapa',
     iconSize: [28, 28],
     iconAnchor: [14, 14],
     html: `<div class="relative flex items-center justify-center w-7 h-7">
       <span class="motion-safe:animate-ping absolute inline-flex h-7 w-7 rounded-full bg-amber-400 opacity-40"></span>
-      <div class="relative w-6 h-6 rounded-full ${fora ? 'bg-violet-500' : 'bg-amber-500'} border-2 border-white shadow-lg flex items-center justify-center text-[11px] font-bold text-white">!</div>
+      <div class="relative w-6 h-6 rounded-full bg-amber-500 border-2 border-white shadow-lg flex items-center justify-center text-[11px] font-bold text-white">!</div>
     </div>`,
   })
 
@@ -198,7 +175,6 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
   tecnicos,
   chamadosAbertos,
   filtroRotas,
-  mostrarForaRmsp,
   mapaRef,
   onZoom,
   onContagens,
@@ -210,8 +186,8 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
   const onContagensRef = useRef(onContagens)
   onContagensRef.current = onContagens
 
-  // Classificação única (chegou vs. dentro vs. fora vs. sem GPS), compartilhada
-  // pelo log [Mapa], pelo desenho dos pinos e pelo aviso do painel.
+  // Classificação única (válido vs. sem GPS), compartilhada pelo log [Mapa],
+  // pelo desenho dos pinos e pelo aviso do painel.
   const classificacao = React.useMemo(
     () => classificarPontos(tecnicos, chamadosAbertos),
     [tecnicos, chamadosAbertos],
@@ -224,16 +200,11 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
     onContagensRef.current?.(contagens, total)
     if (!import.meta.env.DEV) return
     console.info(
-      `[Mapa] chegou ${total} • dentro RMSP ${contagens.dentro} • fora ${contagens.fora} • sem GPS ${contagens.semGps}`,
+      `[Mapa] chegou ${total} • com GPS ${contagens.valido} • sem GPS ${contagens.semGps}`,
     )
     if (contagens.semGps > 0) {
       console.warn(
         `[Mapa] ${contagens.semGps} registro(s) sem GPS (0,0 ou ausente) — não aparecem no mapa`,
-      )
-    }
-    if (contagens.fora > 0) {
-      console.info(
-        `[Mapa] ${contagens.fora} ponto(s) válido(s) fora da RMSP — visíveis com o toggle "Mostrar pontos fora da RMSP"`,
       )
     }
   }, [classificacao, tecnicos.length, chamadosAbertos.length])
@@ -280,8 +251,8 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
     mapaRef.current = mapa
 
     // Sede da empresa: marcador fixo e permanente, fora da camada de dados —
-    // nunca é afetado pelo filtro RMSP, pelos filtros de técnicos/chamados nem
-    // pelas rotas. Tooltip ao passar o mouse + popup ao clicar.
+    // nunca é afetado pelos filtros de técnicos/chamados nem pelas rotas.
+    // Tooltip ao passar o mouse + popup ao clicar.
     L.marker(SEDE.latlng, { icon: iconeSede(), zIndexOffset: 500, keyboard: true })
       .bindTooltip(
         `<p class="font-bold text-emerald-400">${escaparHtml(SEDE.nome)}</p><p class="text-slate-400 text-[11px]">${escaparHtml(SEDE.endereco)}</p>`,
@@ -362,8 +333,8 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
     }
   }, [mapaRef])
 
-  // Redesenha técnicos, chamados e rotas sempre que os dados, o filtro ou o
-  // toggle "mostrar fora da RMSP" mudarem.
+  // Redesenha técnicos, chamados e rotas sempre que os dados ou o filtro de
+  // rotas mudarem. Todo ponto com coordenada válida é exibido, sem filtro de região.
   useEffect(() => {
     const mapa = mapaRef.current
     const camada = camadaDadosRef.current
@@ -373,21 +344,16 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
     mapa.invalidateSize()
 
     const { tecnicos: estadoTecnicos, chamados: estadoChamados } = classificacao
-    const exibir = (estado: EstadoPonto) =>
-      estado === 'dentro' || (mostrarForaRmsp && estado === 'fora')
+    const tecnicosExibidos = tecnicos.filter((t) => estadoTecnicos[t.id] === 'valido')
+    const chamadosExibidos = chamadosAbertos.filter((c) => estadoChamados[c.id] === 'valido')
 
-    const tecnicosExibidos = tecnicos.filter((t) => exibir(estadoTecnicos[t.id]))
-    const chamadosExibidos = chamadosAbertos.filter((c) => exibir(estadoChamados[c.id]))
-
-    // Rotas tracejadas: técnico i -> chamado i (até três, como antes) — só entre
-    // pontos DENTRO da RMSP (fora, as rotas cruzariam o país sem sentido).
+    // Rotas tracejadas: técnico i -> chamado i (até três, como antes), usando
+    // apenas pontos com coordenada válida.
     if (filtroRotas) {
-      const tecnicosRota = tecnicos.filter((t) => estadoTecnicos[t.id] === 'dentro')
-      const chamadosRota = chamadosAbertos.filter((c) => estadoChamados[c.id] === 'dentro')
-      const quantidade = Math.min(tecnicosRota.length, chamadosRota.length, 3)
+      const quantidade = Math.min(tecnicosExibidos.length, chamadosExibidos.length, 3)
       for (let i = 0; i < quantidade; i++) {
-        const tec = tecnicosRota[i]
-        const ch = chamadosRota[i]
+        const tec = tecnicosExibidos[i]
+        const ch = chamadosExibidos[i]
         L.polyline(
           [
             [tec.localizacaoAtual.lat, tec.localizacaoAtual.lng],
@@ -404,12 +370,10 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
       }
     }
 
-    const iconeChDentro = iconeChamado(false)
-    const iconeChFora = iconeChamado(true)
+    const iconeCh = iconeChamado()
     tecnicosExibidos.forEach((tec) => {
-      const estado = estadoTecnicos[tec.id]
       L.marker([tec.localizacaoAtual.lat, tec.localizacaoAtual.lng], {
-        icon: estado === 'fora' ? iconeTecnicoFora(tec.iniciais) : iconeTecnico(tec.iniciais),
+        icon: iconeTecnico(tec.iniciais),
         keyboard: false,
       })
         .bindTooltip(htmlTecnico(tec), {
@@ -420,9 +384,8 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
         .addTo(camada)
     })
     chamadosExibidos.forEach((ch) => {
-      const estado = estadoChamados[ch.id]
       L.marker([ch.lat, ch.lng], {
-        icon: estado === 'fora' ? iconeChFora : iconeChDentro,
+        icon: iconeCh,
         keyboard: false,
       })
         .bindTooltip(htmlChamado(ch), {
@@ -432,14 +395,14 @@ export const MapaCamada: React.FC<MapaCamadaProps> = ({
         })
         .addTo(camada)
     })
-  }, [tecnicos, chamadosAbertos, filtroRotas, mostrarForaRmsp, classificacao, mapaRef])
+  }, [tecnicos, chamadosAbertos, filtroRotas, classificacao, mapaRef])
 
   return (
     <div
       ref={containerRef}
       className="absolute inset-0 z-0 h-full w-full mapa-tiles-dark"
       role="region"
-      aria-label="Mapa da região de São Paulo"
+      aria-label="Mapa de chamados e técnicos em tempo real"
     />
   )
 }

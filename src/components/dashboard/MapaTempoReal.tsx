@@ -20,7 +20,6 @@ const ZOOM_INICIAL = 12
 export const MapaTempoReal: React.FC<MapaTempoRealProps> = ({ tecnicos, chamadosAbertos }) => {
   const [zoomLevel, setZoomLevel] = useState(ZOOM_INICIAL)
   const [filtroRotas, setFiltroRotas] = useState(true)
-  const [mostrarForaRmsp, setMostrarForaRmsp] = useState(false)
   const mapaRef = useRef<LeafletMap | null>(null)
 
   // Guarda o zoom REAL do Leaflet (pode vir fracionado, ex. 10.5, por zoomSnap 0.5);
@@ -35,7 +34,7 @@ export const MapaTempoReal: React.FC<MapaTempoRealProps> = ({ tecnicos, chamados
     [tecnicos, chamadosAbertos],
   )
 
-  const temAviso = contagens.semGps > 0 || contagens.fora > 0
+  const temAviso = contagens.semGps > 0
 
   return (
     <div className="bg-[#0E1F38] rounded-xl border border-[#1E3A5F] flex flex-col h-full shadow-lg overflow-hidden relative">
@@ -78,7 +77,6 @@ export const MapaTempoReal: React.FC<MapaTempoRealProps> = ({ tecnicos, chamados
           tecnicos={tecnicos}
           chamadosAbertos={chamadosAbertos}
           filtroRotas={filtroRotas}
-          mostrarForaRmsp={mostrarForaRmsp}
           mapaRef={mapaRef}
           onZoom={aoMudarZoom}
         />
@@ -107,49 +105,20 @@ export const MapaTempoReal: React.FC<MapaTempoRealProps> = ({ tecnicos, chamados
             </span>
             <span className="text-slate-300 font-medium">Sede da empresa</span>
           </div>
-          {mostrarForaRmsp && (
-            <div className="flex items-center gap-2">
-              <span className="w-3 h-3 rounded-full bg-violet-500 ring-2 ring-violet-400/40 flex items-center justify-center text-[8px] font-bold text-white">
-                •
-              </span>
-              <span className="text-slate-300 font-medium">Ponto fora da RMSP</span>
-            </div>
-          )}
+
           <div className="flex items-center gap-2">
             <span className="w-4 h-0.5 border-t-2 border-dashed border-blue-400" />
             <span className="text-slate-300 font-medium">Rota ativa</span>
           </div>
         </div>
 
-        {/* Aviso discreto de contagem + toggle de pontos fora da RMSP */}
+        {/* Aviso discreto de contagem de registros sem GPS */}
         {temAviso && (
-          <div className="absolute top-3 left-3 z-20 bg-[#0A1628]/95 backdrop-blur-md px-3 py-2 rounded-lg border border-[#1E3A5F] shadow-xl text-[11px] space-y-1.5 max-w-[240px]">
+          <div className="absolute top-3 left-3 z-20 bg-[#0A1628]/95 backdrop-blur-md px-3 py-2 rounded-lg border border-[#1E3A5F] shadow-xl text-[11px] max-w-[240px]">
             <p className="text-slate-300">
-              {contagens.semGps > 0 && (
-                <>
-                  <span className="font-semibold text-amber-300">{contagens.semGps}</span> registro
-                  {contagens.semGps > 1 ? 's' : ''} sem GPS
-                  {contagens.fora > 0 ? ' • ' : ''}
-                </>
-              )}
-              {contagens.fora > 0 && (
-                <>
-                  <span className="font-semibold text-violet-300">{contagens.fora}</span> fora da
-                  RMSP
-                </>
-              )}
+              <span className="font-semibold text-amber-300">{contagens.semGps}</span> registro
+              {contagens.semGps > 1 ? 's' : ''} sem GPS
             </p>
-            {contagens.fora > 0 && (
-              <label className="flex items-center gap-2 cursor-pointer text-slate-300 hover:text-white">
-                <input
-                  type="checkbox"
-                  checked={mostrarForaRmsp}
-                  onChange={(e) => setMostrarForaRmsp(e.target.checked)}
-                  className="accent-violet-500 h-3.5 w-3.5"
-                />
-                Mostrar pontos fora da RMSP
-              </label>
-            )}
           </div>
         )}
       </div>
