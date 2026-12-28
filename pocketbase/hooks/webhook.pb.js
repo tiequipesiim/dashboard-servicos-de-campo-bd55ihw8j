@@ -471,6 +471,9 @@ routerAdd('POST', '/backend/v1/webhook/fieldcontrol', (e) => {
             ordem.set('duracao_estimada_horas', Math.min(24, durMin / 60))
             preenchidos.push('duracao')
           }
+          // A task do FC traz coords no próprio corpo (às vezes só ela tem a
+          // coordenada real da visita) — aplica com a mesma proteção de 0,0.
+          if (aplicarCoordsSeguras(ordem, recurso.coords)) preenchidos.push('coords')
           const empId = String(recurso.employee && recurso.employee.id ? recurso.employee.id : '')
           if (empId !== '') {
             let tec = null
