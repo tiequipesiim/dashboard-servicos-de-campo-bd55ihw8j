@@ -33,12 +33,13 @@ const CENTRO_INICIAL: L.LatLngExpression = [-20.8125851, -49.3804212]
 const ZOOM_INICIAL = 12
 
 // Sede da empresa (fixa, sempre visível): R. São Carlos, 272 – Jardim Europa,
-// São José do Rio Preto/SP, 15014-480 (mesmas coordenadas exatas usadas como
-// centro até a v0.0.24, confirmadas por geocodificação Nominatim/OSM).
+// São José do Rio Preto/SP, 15014-480 (coordenadas exatas do cadastro oficial
+// da empresa no Google Maps; as antigas −20.8226904/−49.383173 caíam na R.
+// Capitão José Maria).
 const SEDE = {
   nome: 'Sede da empresa',
   endereco: 'R. São Carlos, 272 – Jardim Europa, São José do Rio Preto – SP, 15014-480',
-  latlng: [-20.8226904, -49.383173] as L.LatLngExpression,
+  latlng: [-20.8213949, -49.3821225] as L.LatLngExpression,
 }
 // Zoom mínimo 4: permite afastar até ver o Brasil inteiro no rodapé de zoom
 // (deve casar com ZOOM_MINIMO de MapaTempoReal.tsx).
